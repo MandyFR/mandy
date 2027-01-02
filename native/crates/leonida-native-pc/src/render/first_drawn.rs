@@ -149,7 +149,8 @@ mod tests {
         let marked = body(include_str!("pipelines.rs"), "    pub(super) fn marked(&self,", "\n    }\n");
         let arguments = body(include_str!("recorder.rs"), "    unsafe fn arguments(&mut self,", "\n    }\n");
         let draw = body(include_str!("recorder.rs"), "    pub(crate) unsafe fn draw(&mut self, work: Work) {", "\n    }\n");
-        let ends = body(include_str!("hooks.rs"), "extern \"system\" fn frame_ends() -> u64 {", "\n}\n");
+        let ends = body(include_str!("hooks.rs"), "\nfn the_frame_ends() {", "\n}\n");
+        let hook = body(include_str!("hooks.rs"), "extern \"system\" fn frame_ends() -> u64 {", "\n}\n");
         let known = body(include_str!("crash.rs"), "fn known(device: &ID3D12Device) -> String {", "\n}\n");
         let before = |text: &str, first: &str, then: &str| matches!((text.find(first), text.find(then)), (Some(a), Some(b)) if a < b);
         let missing: Vec<&str> = [
@@ -157,7 +158,9 @@ mod tests {
             ("who gives the count", arguments.contains("made.marked(open, self.indirect)")),
             ("whose count it is, in front of that", before(&draw, "self.indirect = matches!(work, Work::Indirect { .. });", "self.arguments(&list, Pipe::Graphics,")),
             ("the report on a lost card", known.contains("super::first_drawn::told()")),
-            ("the frames", ends.matches("super::first_drawn::frame(s.r.ends.all());").count() == 1),
+            ("the frames", ends.matches("super::first_drawn::frame(s.r.ends.all());").count() == 1 && ends.contains("\n        super::first_drawn::frame(s.r.ends.all());\n")),
+            // (Its first step, under no condition.)
+            ("the end of each", hook.starts_with("\n    crate::engine::round::ends_frame(the_frame_ends);\n")),
         ]
         .into_iter()
         .filter_map(|(what, there)| (!there).then_some(what))

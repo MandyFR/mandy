@@ -12,7 +12,7 @@ All are under the GPL-3.0-or-later where nothing else is said. Which commit brou
 - **Hustler** (`git.gtahub.st/skodar/CoinTosser`), by CoinTosser, and **Hustler AMD**, with pyrodonkey and cryptical1864.
 - **larp** and **LarpCity** (`github.com/larpcity/larp`), by CNF, gamingwithhomie and contributors, among them dekrom and lysergia25.
 - **VODKA** (`github.com/skuza-oss/vodka`), by skuza and contributors; **Vodka Continued**, by ClemEsBot1 and contributors; vodka-rdna, by VGLALALA.
-- **Tequila**, by recompdev, with aa-stdioh, albiiced, BadmanMassive, freshdyn0, MagdalenaBaie and Marc Mas.
+- **Tequila**, by recompdev, with aa-stdioh, albiiced, BadmanMassive, Ememas07, freshdyn0, MagdalenaBaie and Marc Mas.
 - **larp-more-better**, by cuddlyblanket and contributors, and LarpSandwich, by MochaMishu.
 - **Coroq**, by its contributors: copyright (C) 2026 the Coroq contributors.
 - **EngineHook**, by its authors.
@@ -24,8 +24,8 @@ All are under the GPL-3.0-or-later where nothing else is said. Which commit brou
 - VI-Ultrawide, by outcome (MIT, below).
 
 **Patches and findings:** Baphomet, BoogieWoogie23, challi1337, devGiancarloP, dilih, DominickDuh, dude-VIctory-lmao, ExzoTikStyle, hombx, HungrySharkNet, ilovetoscam,
-LarpCeption, LazyRedCat, LeagueRaINi, LFreitag, LooN, mynzjerko, mythical, ntsthay, OZeT, pixzl, quiet_orbit, r3d, reqlay, Sauce, sher1y, SMT, SnakeD, Stygia,
-tikD1337, UnknownSafe, vcrpj3v2, VictorGabb, YourDevil54, Zenka, Zum0DePapaya. What a Steam Controller reports is known from iczero/steam-controller-stuff (MIT) and SDL (zlib).
+KevinParnell, LarpCeption, LazyRedCat, LeagueRaINi, LFreitag, LooN, mynzjerko, mythical, ntsthay, OZeT, pixzl, quiet_orbit, r3d, reqlay, Sauce, sher1y, SMT, SnakeD, Stygia,
+thefrizzynero, tikD1337, UnknownSafe, vcrpj3v2, VictorGabb, Xiaohu, YourDevil54, Zenka, Zum0DePapaya. What a Steam Controller reports is known from iczero/steam-controller-stuff (MIT) and SDL (zlib).
 
 ## Under other licences
 

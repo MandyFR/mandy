@@ -2467,6 +2467,7 @@
   "native.off": "Back to Stable",
   "native.row.choice": "The native engine does not have this choice: it uses its own default.",
   "native.row.none": "Does nothing with the native engine yet.",
+  "native.row.sun_low": "Stays at Low on a Radeon RX 6000: with more, the graphics card crashed, often within a minute. Your choice is kept.",
   "native.room": "There is {free} free on drive {drive}, and the native engine’s first start needs {needed}. Free some room, then start again. Otherwise Mandy uses the stable engine.",
   "native.room.title": "Not enough room for the native engine",
   "native.unused.card": "The card {card} does not have what it needs: {what}.",

@@ -117,6 +117,8 @@
         "look.native.not_here.cores": "適用於由兩部分組成、各有快取的處理器，例如 12 或 16 核心的 Ryzen 9。此處沒有可選項。",
         "look.native.not_kept": "無法寫入 {0}（{1}）：所選內容在遊戲結束前有效。",
         "look.native.not_yet": "原生引擎尚未支援",
+        "look.status.sun_low": "這類顯示卡（Radeon RX 6000）的這項陰影維持「{0}」：再高時顯示卡曾經當機，往往不到一分鐘。你的選擇會保留，修正後重新生效。",
+        "look.under.stays": "在此顯示卡上維持「{0}」",
         "look.under.waits": "下次啟動生效 · 目前：{0}",
         "look.moment.remade": "遊戲正在重建畫面：短暫卡頓屬正常。",
         "look.moment.textures": "紋理會逐漸變化，已載入的也一樣。",

@@ -118,6 +118,8 @@
         "look.native.not_here.cores": "Für Prozessoren aus zwei Teilen mit je eigenem Cache, etwa ein Ryzen 9 mit 12 oder 16 Kernen. Hier gibt es nichts zu wählen.",
         "look.native.not_kept": "{0} konnte nicht geschrieben werden ({1}): deine Auswahl gilt, bis das Spiel endet.",
         "look.native.not_yet": "Mit der nativen Engine noch nicht verfügbar",
+        "look.status.sun_low": "Mit dieser Art von Grafikkarte (Radeon RX 6000) bleiben diese Schatten bei „{0}“: Darüber stürzte sie ab, oft innerhalb einer Minute. Deine Auswahl bleibt gespeichert und gilt wieder, sobald das behoben ist.",
+        "look.under.stays": "Bleibt auf dieser Karte bei „{0}“",
         "look.under.waits": "Beim nächsten Start · jetzt: {0}",
         "look.moment.remade": "Das Spiel baut sein Bild neu auf: Ein kurzer Ruckler ist normal.",
         "look.moment.textures": "Die Texturen ändern sich nach und nach, auch die schon geladenen.",

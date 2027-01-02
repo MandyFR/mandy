@@ -69,6 +69,9 @@ enum Fault {
     ReadsEither { register: Register, holds: [u64; 2], field: u64 },
     /// The same, and only where this is so.
     ReadsWhere { register: Register, holds: u64, field: u64, so: fn(&CONTEXT) -> bool },
+    /// A read at `field` of an entry of a list: `list` holds nothing, and `offset` how far into it the entry is, of which the
+    /// first is at `first`. (Whoever walks such a list fetches where it is anew for each entry.)
+    ReadsEntry { list: Register, offset: Register, first: u64, field: u64 },
     /// A read somewhere behind this register, which holds nothing.
     ReadsFrom(Register),
     /// The call of an object's second function (`[rax + 8]`), where `rax` is no table of the title's.
@@ -270,12 +273,12 @@ static PLACES: [Place; 48] = [
         code: &[(0x28c_deb8, Code::new(13, 0x10f0_261d_d730_6937))],
         what: "a streamed object is in none of the three tables that know its size: 0",
     },
-    // The ground under a character: the list of what the character touches is gone while its count is not yet 0. The
-    // three searches in it answer as for a character that touches nothing.
+    // The ground under a character: the list of what the character touches is gone while its count is not yet 0, before the
+    // first entry is read or while the list is walked. The three searches in it answer as for a character that touches nothing.
     Place {
         name: "ground",
         at: 0x33a_e9a0,
-        fault: reads(rcx, 0x8),
+        fault: Fault::ReadsEntry { list: rcx, offset: rax, first: 0, field: 0x8 },
         answer: Answer::At(0x33a_e9d9, Some(0)),
         code: &[
             (0x33a_e999, Code::new(13, 0x0b10_2c3a_6d1e_63f9)),
@@ -286,7 +289,7 @@ static PLACES: [Place; 48] = [
     Place {
         name: "ground",
         at: 0x33a_e356,
-        fault: reads(rcx, 0x8),
+        fault: Fault::ReadsEntry { list: rcx, offset: rax, first: 0, field: 0x8 },
         answer: Answer::At(0x33a_e309, Some(0)),
         code: &[
             (0x33a_e34f, Code::new(13, 0x0b10_2c3a_6d1e_63f9)),
@@ -297,7 +300,7 @@ static PLACES: [Place; 48] = [
     Place {
         name: "ground",
         at: 0x33a_db05,
-        fault: reads(rax, 0x30),
+        fault: Fault::ReadsEntry { list: rax, offset: rdi, first: 0x20, field: 0x10 },
         answer: Answer::At(0x33a_dee9, None),
         code: &[
             (0x33a_daf5, Code::new(22, 0xbcf2_3255_4b55_43e0)),
@@ -738,6 +741,11 @@ fn read_failed(fault: &EXCEPTION_RECORD, address: Option<usize>) -> bool {
         && address.is_none_or(|address| fault.ExceptionInformation[1] == address)
 }
 
+/// Whether one of a list of contacts begins so far into it, the first at `first`: 64 bytes each, and the title counts them in 16 bits.
+fn is_an_entry(at: u64, first: u64) -> bool {
+    at.checked_sub(first).is_some_and(|behind| behind % 0x40 == 0 && behind / 0x40 <= 0xffff)
+}
+
 /// Whether `fault` is what is wrong at a place of the image at `base`.
 fn is_the_fault(kind: &Fault, base: usize, fault: &EXCEPTION_RECORD, ctx: &mut CONTEXT) -> bool {
     match *kind {
@@ -750,6 +758,10 @@ fn is_the_fault(kind: &Fault, base: usize, fault: &EXCEPTION_RECORD, ctx: &mut C
         }
         Fault::ReadsWhere { register, holds, field, so } => {
             read_failed(fault, Some((holds + field) as usize)) && *register(ctx) == holds && so(ctx)
+        }
+        Fault::ReadsEntry { list, offset, first, field } => {
+            let at = *offset(ctx);
+            *list(ctx) == 0 && is_an_entry(at, first) && read_failed(fault, Some((at + field) as usize))
         }
         Fault::ReadsFrom(register) => read_failed(fault, None) && *register(ctx) == 0,
         // (An address no pointer can have is told as the last one.)
@@ -927,6 +939,10 @@ mod tests {
             Fault::ReadsWhere { register, holds, field, .. } => {
                 *register(&mut ctx) = holds;
                 fault.ExceptionInformation[1] = (holds + field) as usize;
+            }
+            Fault::ReadsEntry { list, offset, first, field } => {
+                (*list(&mut ctx), *offset(&mut ctx)) = (0, first);
+                fault.ExceptionInformation[1] = (first + field) as usize;
             }
             Fault::ReadsFrom(register) => *register(&mut ctx) = 0,
             Fault::NoTable => (ctx.Rax, fault.ExceptionInformation[1]) = (0, 8),
@@ -1158,6 +1174,27 @@ mod tests {
         }
     }
 
+    /// And it may go while it is walked: then the read is as far behind nothing as the walk has come.
+    #[test]
+    fn contacts_that_go_while_they_are_walked_are_none() {
+        for (at, on, offset, first, field) in [
+            (0x33a_e9a0, 0x33a_e9d9, rax as Register, 0, 8),
+            (0x33a_e356, 0x33a_e309, rax, 0, 8),
+            (0x33a_db05, 0x33a_dee9, rdi, 0x20, 0x10),
+        ] {
+            let asked = |behind: u64| {
+                let (mut fault, mut ctx) = faulting(place(at));
+                *offset(&mut ctx) = first + behind;
+                fault.ExceptionInformation[1] = (first + behind + field) as usize;
+                let goes = answer(place(at), BASE_AT, &fault, &mut ctx, there);
+                assert_eq!(ctx.Rip, (BASE_AT + if goes { on } else { at }) as u64, "{at:#x}");
+                goes
+            };
+            assert!([0, 1, 7, 0xffff].iter().all(|n| asked(n * 0x40)), "{at:#x}");
+            assert!(!asked(0x10) && !asked(0x1_0000 * 0x40), "{at:#x}: no entry of a list");
+        }
+    }
+
     #[test]
     fn a_character_without_tasks_is_not_free() {
         assert_eq!(goes_on(0x4be_bb60).0, 0x4be_bbb1, "the way out of the other tests, which clears the answer");
@@ -1357,6 +1394,11 @@ mod tests {
                 Fault::Reads { register, .. } | Fault::ReadsEither { register, .. } | Fault::ReadsWhere { register, .. } => {
                     refused(&|fault, _| fault.ExceptionInformation[1] += 8);
                     refused(&|_, ctx| *register(ctx) += 0x1000);
+                }
+                Fault::ReadsEntry { list, offset, .. } => {
+                    refused(&|fault, _| fault.ExceptionInformation[1] += 8);
+                    refused(&|_, ctx| *list(ctx) += 0x1000);
+                    refused(&|_, ctx| *offset(ctx) += 0x40);
                 }
                 Fault::ReadsFrom(register) => refused(&|_, ctx| *register(ctx) += 0x1000),
                 Fault::NoTable => refused(&|fault, _| fault.ExceptionInformation[1] += 8),
@@ -1584,6 +1626,56 @@ mod tests {
             assert!(said.is_none_or(|said| notice.as_ref().is_some_and(|text| text.contains(said) && text.contains("(copy, title+0x50705d0, 1 times)"))), "{notice:?}");
             assert_eq!(said.is_some(), notice.is_some());
         }
+        println!("went on");
+    }
+
+    /// What a character touches, for the title's own search in it: where the list is, and how many it has.
+    #[repr(C)]
+    struct Contacts {
+        list: AtomicUsize,
+        other: [u8; 0x1e - 8],
+        count: u16,
+    }
+    static CONTACTS: Contacts = Contacts { list: AtomicUsize::new(0), other: [0; 0x1e - 8], count: 3 };
+
+    /// In place of the title's question whose contact it is, which the search asks while it is at one of them: the list goes.
+    extern "system" fn whose_and_they_go(_handle: u32) -> u64 {
+        CONTACTS.list.store(0, Relaxed);
+        0
+    }
+
+    /// The title's own search in what a character touches, whole: the list goes while it is at the first of three.
+    #[test]
+    fn the_title_s_own_search_of_contacts_goes_on_as_they_go() {
+        #[repr(C, align(64))]
+        struct Three([[f32; 16]; 3]);
+        #[repr(C, align(16))]
+        struct Way([f32; 4]);
+        type Search = extern "system" fn(&Contacts, f32, &Way, u8, u64, u8, u8, u8, *mut u8) -> u32;
+        let Some(file) = player_copy() else { return };
+        if !alone() {
+            return;
+        }
+        // (The search, the numbers it reads, and where it asks whose a contact is.)
+        let parts = [(0x33a_d9b0, 0x5b2), (0x5fc_6ec0, 0x180), (0x615_b49c, 4), (0x615_dda4, 4), (0x540_d1f0, 16)];
+        let base = image_of(&file, &parts, &[]);
+        let mut ours = [0x48, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xe0]; // mov rax, ours; jmp rax
+        ours[2..10].copy_from_slice(&(whose_and_they_go as *const () as u64).to_le_bytes());
+        // SAFETY: in a page made above, which is nobody else's and can be written.
+        unsafe { std::ptr::copy_nonoverlapping(ours.as_ptr(), (base + 0x540_d1f0) as *mut u8, ours.len()) };
+        crate::crash::report_crashes();
+        assert!(enable_title_faults(crate::hooks::BUILD_1_0_2_1, base, "").0);
+        // Each lies 1 deep (+8) and looks up (+0x30), as what is asked for does.
+        let mut one = [0.; 16];
+        (one[2], one[14]) = (1., 1.);
+        let (three, up) = (Three([one; 3]), Way([0., 0., 1., 0.]));
+        CONTACTS.list.store(three.0.as_ptr() as usize, Relaxed);
+        // SAFETY: the title's own function, whole, with what it reads.
+        let search = unsafe { std::mem::transmute::<usize, Search>(base + 0x33a_d9b0) };
+        assert_eq!(search(&CONTACTS, 0., &up, 1, 0, 0, 0, 0, std::ptr::null_mut()), 0, "the first, as in an empty list");
+        assert_eq!(CONTACTS.list.load(Relaxed), 0, "it asked whose one was");
+        let said = title_fault_notice().unwrap();
+        assert!(said.contains("(ground, title+0x33adb05, 1 times)"), "{said}");
         println!("went on");
     }
 

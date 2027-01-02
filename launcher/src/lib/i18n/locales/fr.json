@@ -2467,6 +2467,7 @@
   "native.off": "Revenir au stable",
   "native.row.choice": "Ce réglage n’existe pas en natif : il garde le sien.",
   "native.row.none": "Sans effet en natif pour l’instant.",
+  "native.row.sun_low": "Reste sur Bas avec une Radeon RX 6000 : au-dessus, la carte graphique plantait, souvent en moins d’une minute. Ton choix est gardé.",
   "native.room": "Il reste {free} sur le disque {drive}, et le premier lancement en natif demande {needed}. Libère de la place, puis relance. Sinon, Mandy utilise le moteur stable.",
   "native.room.title": "Pas assez de place pour le moteur natif",
   "native.unused.card": "La carte {card} n’est pas compatible : il manque {what}.",

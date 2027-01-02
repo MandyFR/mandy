@@ -151,11 +151,19 @@ fn books() -> MutexGuard<'static, Books> {
 }
 
 /// A call to Windows for memory that is not back yet.
-pub(super) struct Call(u64);
+pub(super) struct Call {
+    number: u64,
+    what: What,
+    of: &'static str,
+    bytes: u64,
+    begun: Instant,
+}
 
 impl Drop for Call {
     fn drop(&mut self) {
-        books().ends(self.0);
+        books().ends(self.number);
+        let [began, over] = [self.begun, Instant::now()].map(super::whose::clock);
+        crate::engine::round::asked(self.what.name(), self.of, self.bytes, began, over);
     }
 }
 
@@ -164,7 +172,7 @@ impl Drop for Call {
 pub(super) fn begins(what: What, of: &'static str, bytes: u64) -> Call {
     #[cfg(test)]
     tests::HERE.with_borrow_mut(|here| here.push((what, of, bytes)));
-    Call(books().begins(what, of, bytes, None))
+    Call { number: books().begins(what, of, bytes, None), what, of, bytes, begun: Instant::now() }
 }
 
 /// This thread asked Windows for so many bytes, which are there once `fence` has come to `value`.
@@ -194,6 +202,16 @@ pub(super) mod tests {
         books.look();
         let of = || books.open.iter().filter(|r| r.until.as_ref().is_some_and(|(its, _)| its == fence));
         (of().count(), of().map(|r| r.bytes).sum())
+    }
+
+    /// What a recording job asked Windows for is in a long frame's line.
+    #[test]
+    fn a_long_frame_hears_of_what_took_long() {
+        let line = crate::engine::round::tests::noted_in(|| {
+            let _call = begins(What::Evicted, "a test", 3 << 20);
+            std::thread::sleep(Duration::from_millis(3));
+        });
+        assert!(line.starts_with("; in it asking Windows for memory ") && line.contains(" ms (1), the longest it asked Windows for was Evict for a test (3.0 MiB), "), "{line}");
     }
 
     #[test]

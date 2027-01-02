@@ -456,6 +456,22 @@ What stays: two translated programs, for lights whose shadows come from the scre
 the frames. The lighting has their half shadows too bright, as before, and a tile that goes from them to a trace begins too bright for some frames. And if a driver
 refuses one of the seven, the pack's own of that one runs beside the six others.
 
+### The sun's shadows stay low on an RX 6000
+
+With "Ray-traced sun shadows" above Low the title traces the sun in its tiles with three other programs (`7ec122fc9eedf367`, `693d1d787d4a22eb`,
+`ffd9788ba9fec033`). All nine logs of a Radeon RX 6000 (six models at least) that ran them with 2.2.7 end with the card lost, eight of them within a minute, and
+none of 33 logs that name none of the three. That the card stood in these three is not shown: eleven programs were open in each of those logs, the three among them.
+
+So on a card of that generation under Windows the title gets low and no more, whether the preset asks for more, `settings.ini` or F1 in the middle of the game,
+and also where the title has more by itself (`settings/mod.rs`, `on_this_card`; the rule is `keeps_the_sun_low` in `leonida-native-menu`, `does.rs`). It goes by
+the kind of the card, so graphics inside AMD's processors of the same kind are held too; no log of one is known. What the player chose stays his choice: his file
+keeps it, F1 shows it and says beside it what runs. The log says what was wanted in one line ("stay low though"), and its list of settings has what runs. Who
+counts logs by this setting: where a player changes it in the middle of the game, one line has what was chosen, and the one behind it ("the engine has
+already" or "changes") that it is low. A lost card is not put down to it either, for it had not run.
+
+After 2.2.7 the three were changed to walk with one ray query each (2.2.7 had up to 36 of them). Whether that was it nobody knows: no such card has run them
+yet. `LEONIDA_NATIVE_SUN_STAYS_LOW=0` lets the choice through to find out; once it is shown to hold, all of this can go.
+
 ### Leaves in the sun's shadows
 
 The sun's ray traced shadows (`RTShadowTrace32*`, twenty programs of `shaders/replace`) cut leaves out of their cards: `sun_uv_alpha.hlsli` tests the
@@ -740,6 +756,20 @@ the books behind him (2.7 seconds of 2 in a test). The books, the loads and the 
 one is free: so his limit holds whatever another thread is at. Up to ten tries were seen to fail in a row. In a test with the game's timer two who waited had
 them within 4.2 ms in 99 of 100 cases, and 9 at the latest; eight, with 400 jobs, within 9.6 ms, and 21 of 4,000 after more than 12.
 
+**A small picture that the title keeps writing goes along in the list that reads it** (`render/small.rs`). Of 303 waits in vain that our logs name, 294 were for one picture of 128x72 with
+seven levels, which the title's processor writes about twice a frame (reckoned from one of its five addresses) and has read soon after that. It went to the thread that lays out, to the one that sends, to the copying queue
+and back, and whoever recorded the work that reads it stood for all of it. A wait for a texture took 1.9 ms on average in 82 runs on an RTX 3090, and 5.4 in a drive on a laptop's RTX 4070. Now the list that is about to read such a picture copies its rows
+into a texture that no other list has, in front of what reads it, and nobody waits (`Recorder::takes_along`). As every list has its own, it does not matter in what order the card gets them, and none finds
+an older picture than one before it did. Work that waits for nothing takes it along as well, for the same reason, and so does a draw with a view of its own, which waited up to 50 ms. What copies the whole of
+such a picture at the title's request still waits for it. What a program looks up by numbers of its material comes when it comes, as before.
+
+The rows of a write are laid out once for all lists, by whoever is first: the thread that lays out for everybody, or one that records. Nobody waits for another who is at it, and no lock is held while bytes are
+copied. So two threads that want the same write at the very same moment both lay it out. On an i9-13900K, busy with other work, fetching and laying out took 15 to 25 µs, and 37 to 48 where
+nothing of it was in the caches, both in the middle; the slowest twentieth of the latter took 46 to 67. The bytes are fetched when the list is recorded: the title has said by then that they are there, and does not
+write over them before the card is through with that list, which on the console reads them where they are. It holds for pictures of up to 128 KiB in the title's memory, 16 of them at a time; each gets 32 textures in a heap of their own (up to 128) and 12 places for rows (up to 48) from the thread that lays out, once the title has written it 16 times and a list has
+asked for one in vain. That list waits as before, and so does every other that finds none free: it may find an older picture then, when its time is over. The regular line says how many lists took one along, how many waits fell away, and how often a thread that records was
+first and how long that took at the most. `LEONIDA_NATIVE_OWN_AT_ONCE=0` has all of them wait again.
+
 **The log names every long wait** (`render/brought.rs`): "a texture was waited for 8.2 ms, in vain: 128x72, format 41, 7 levels, the title writes it itself, ...". A wait of 8 ms or more has such a
 line, once the world is drawn: 40 in a run, and no more than three for textures that look alike, for nearly all long waits are for one small picture. It says which texture it was (size, format, whether it is
 one of the game's files' or the title writes it itself), how often something had come for it, and which program is about to read it: that of the stage whose view it is (or that it was for a
@@ -936,6 +966,13 @@ clock alone once, five seconds after another size of the picture: a frame that s
 
 Both lines stand in the log once more at each moment of a start: when the device is just made, when the first pipelines that were asked for are there, when the
 world is up, and when the card is over its budget for the first time (what Windows gives the game, or the player's limit). So it also says when the rest came.
+
+Behind the rest on the card stand how long the driver's own threads worked since the start ("D3D Background Thread N", looked at every five seconds: `driver.rs`) and
+how many of the engine's pipelines something was drawn or dispatched with. For minutes after pipelines were made the driver compiles programs again there. In 56 logs of
+one RTX 3090 the rest went up by 1 MiB a minute while those threads had next to nothing to do and by about 30 while they worked, from half a minute after the world was up, in
+steps that grow slowly, by some 5 %. More than half of the growth comes before that, as thousands of pipelines are met, with idle threads too. 10,600 pipelines more that were
+made before the world was up, and not used, came to 2 MiB. That the programs in use, and those compiled again, are what lies there is likely and not shown: nobody has looked
+with that work switched off. With both numbers in the line any log can be read for it.
 
 ## A limit for the card's memory
 
@@ -1977,13 +2014,50 @@ there, the nearest first, as addresses in the program. `outside of that tick the
 another one, since about then. Only its waits for jobs and for the render thread are seen: a lock, a sleep or a file it reads have no such words, and why
 the jobs took that long the line does not say. Neither is taken off what is unexplained. `LEONIDA_NATIVE_WAIT_PLACES=0`: they are not looked at.
 
-`the render thread's longest wait was 38.0 ms for the recording of lighting`: the same of the render thread, for a job of the recording by its name, for the
-main thread or its list, or for jobs of its own with the place. Then what was at work so long (`engine/longest.rs`): the render thread's phases and what it
-did from one frame's to the next, the longest job of the recording (`45.0 ms from 0.1 on`: that long after the frame's first job was queued), and the longest
-stretch of a worker from one look for a job to the next, by the engine's function it began with. Each has how long its thread was on a processor and on which
-one it began and ended. Nearly all of the time: it worked, and the processor's number tells whether on a slow core. Little of it: it stood, at a lock, in
-a call to Windows, or because others had the processors. Each is the longest that ended since about then, for the picture that came late or for the one
-behind it. The same switch leaves it out.
+`the render thread's round took 58.1 ms, 4.9 of it at work: 52.3 asleep for 71 jobs, 1.2 handing their lists over, 3.9 in 3 phases of its own, 1.2 of that
+at work (end of the frame's draws 3.5, begin of the frame's draws 0.4; the frame's end 2.1 of all), 0.2 waiting for the main thread, 0.1 for its list, 0.4
+elsewhere; it slept longest for lighting, 47.3 ms: queued at 0.2, taken at 0.3 by thread 4711, stood 12.0 ms until the lists of view 7 were there, begun at
+12.3, done at 47.9, 6 % of it at work; in it long calls of the driver 31.0 ms (12), waiting for textures 4.1 ms (1); all jobs were done 48.0 ms after the
+first was queued, 16.2 as a rule` (`engine/round.rs`): what the render thread did for this picture, for a long wait of the main thread's for it says nothing
+of what it was for. A round goes from one end of a frame to the next, cut where the renderer is through with the frame and the engine is about to have it
+shown, and each picture has the one that ended last before it: `no round of the render thread's ended for this picture` stands there if none did. As a rule
+that is its own. Where the same line has `handing the picture over` with a frame's time or more, the thread that shows pictures stood, and the round may be
+the next one's: then it explains too little. Look at the two lengths as well: a picture is counted from one that is shown to the next, and where a round is
+some milliseconds shorter the rest of the delay lies outside it. What the engine does behind the cut, it waits for the card there too, is in the round of
+the next picture. The render thread waits for the main thread and for the frame's list, queues the frame's recording jobs, sleeps for one after another,
+hands the lists of each over, and runs a few phases itself. Most of a round it sleeps. So the one job is told of that it slept for longest: moments are in
+milliseconds after the first job was queued. `stood`: a job that draws what is seen in a view cannot begin before the engine's workers have gathered that
+(`+0x317F0` is the end of it), and its thread stands until then; a job that waits for no view has no such words. `at work`: how much of the time from its
+beginning until it was done its thread was on a processor (with a job of a millisecond or more); on one with cores of two kinds `begun on a slow core`,
+`done on a slow core` or both behind it. `long calls of the driver`: a program was being set for half a millisecond or more (`taken_in.rs`); the driver may
+compile it anew there. Of those, of our waits, of what Windows was asked for and of `waiting for jobs of its own` (the render thread's, with the place
+further on in the line) the three longest are named, each from 50 microseconds on; a wait inside another counts once. Of the phases of its own the three
+longest have their times, and behind them stands the same for those. `as a rule` is the middle one of the last 31 rounds.
+
+How to read it. A large `stood` is no fault of that job's: it waited for the engine's workers, and what is late is the gathering of what that view sees.
+Then look whether the same view comes again in the next long frames. (How many processors the program and others had stands behind it in the same line, but
+over one frame that is coarse: lean on it over many frames alone.) A view's number is its place in a table of the engine's. With little `stood` the job
+itself took long: with `at work` near 100 % it had much to do, or sat on a slow core; with `at work` low it slept, and what stands behind `in it` says for
+what; if that is little too, it slept for something nobody notes: a lock, the driver, or Windows. `taken` long behind `queued` means that all recording
+threads were busy. If the round has little sleep and much `in phases of its own` or `elsewhere`, no job was late: the render thread did it itself, or stood
+there, which the time `at work` behind its phases tells apart. (`asleep until the card was so far` behind them: it waited for the card.) Much `waiting for
+the main thread` sends one on to the longest tick in the same line.
+
+What has a name there beyond what has one as a rule (the middle one of the last 31 rounds, for that much is in the usual time of a frame) is taken off what
+is unexplained, if it is longer than what was noted elsewhere: of the sleep for that job the time it stood for its view and what was noted inside it; or the
+phases of its own, if those were longer, as far as the thread was at work there or noted what it waited for. (What it noted and may have worked at, a
+program that compiles, counts once: where the two cannot be told apart too little is explained, never too much.) A job that simply had much to do has no
+such name, and stays unexplained; then `at work` is high. Programs of the lighting that a thread of ours sets (`noted.rs`) are not in it, but for the first
+time each is set. `LEONIDA_NATIVE_LONG_ROUNDS=0`: none of this is measured, and what the next paragraph has of the render thread and the recording stands in
+its place.
+
+`the render thread's longest wait was 38.0 ms for its jobs, at +0x...`: the same of the render thread, for jobs of its own with the place. Without the round
+above also for a job of the recording by its name, or for the main thread or its list. Then what was at work so long (`engine/longest.rs`): the longest
+stretch of a worker from one look for a job to the next, by the engine's function it began with; and without the round above the render thread's phases and
+what it did from one frame's to the next, and the longest job of the recording (`45.0 ms from 0.1 on`: that long after the frame's first job was queued).
+Each has how long its thread was on a processor and on which one it began and ended. Nearly all of the time: it worked, and the processor's number tells
+whether on a slow core. Little of it: it stood, at a lock, in a call to Windows, or because others had the processors. Each is the longest that ended since
+about then, for the picture that came late or for the one behind it. `LEONIDA_NATIVE_WAIT_PLACES=0` leaves it out.
 
 Whoever waits for a lock can say how long, and not for whom. Two locks of the files' textures, the books and the jobs, remember where in the code they were
 locked last (`slow::Kept`; a write of eight bytes each time). A wait of 50 ms or more for one of them has a line with the next frame, for each of the two
@@ -2291,13 +2365,15 @@ once when something is made is none of these (a pipeline: the shorter programs),
 | `LEONIDA_NATIVE_JOB_SHARE=0` | the engine's own numbers count again: without it every job counts for a whole worker when the engine decides how many to wake, so jobs that can run side by side do (`engine/job_share.rs`); the engine has five sixteenths for most |
 | `LEONIDA_NATIVE_WAIT_LOOK=<microseconds>` | the main thread looks on for so long whether its jobs are done before it sleeps (`engine/waits.rs`; it keeps a processor busy). Without it 50 where the lighting's lists are noted by themselves (12 logical processors, six fast cores), else 0; `0`: it sleeps at once, as the engine has it |
 | `LEONIDA_NATIVE_LONG_FRAMES=<ms>` | from how long on a frame can have a line of its own ("Long frames"; as a rule 50). One still has to take half as long again as the usual ones, and 6 ms more |
-| `LEONIDA_NATIVE_WAIT_PLACES=0` | a long frame's line does not say where the engine's main and render threads waited longest, nor which work took longest (`engine/waits.rs`, `engine/longest.rs`, "Long frames") |
+| `LEONIDA_NATIVE_WAIT_PLACES=0` | a long frame's line does not say where the engine's main and render threads waited longest, nor which work took longest (`engine/waits.rs`, `engine/longest.rs`, "Long frames"), and the render thread's round has no `waiting for jobs of its own` |
+| `LEONIDA_NATIVE_LONG_ROUNDS=0` | nor what the render thread did for that picture, and for which job it slept longest; the longest waits and work of the last moments stand there instead (`engine/round.rs`, "Long frames") |
 | `LEONIDA_NATIVE_WAITS=1` | says with the log's other lines where the main and the render thread wait, for how long a frame, and what the engine's workers do meanwhile (`waits: ...`). Off without it; it is only there to measure with |
 | `LEONIDA_SPARE_JOBS=0` | a thread that finds the engine's pool of jobs empty waits for one, and the engine ends the game after 10,000 looks (the usual engine's fix, `leonida-native-usual`: without this the job is one of 16,384 of ours) |
 | `LEONIDA_JOB_ROOM=0` | the engine's own number of places for its jobs, and for what somebody waits for, where the engine ends the game at once with none left (the usual engine's: four times as many each) |
 | `LEONIDA_PART_LIST=0` | a list of parts says how many records it has before they are there, for other threads to read (the usual engine's: it is empty until then) |
 | `LEONIDA_RESET_ORDER=0` | a reset of the picture that is wanted while a frame is being begun works on that frame (the usual engine's: it waits for the next one) |
 | `LEONIDA_NODE_STEP=0` | the step of an animation node may keep the node's lock when somebody falls in the middle of it, and the game stands still (the usual engine's: a step that has begun also ends) |
+| `LEONIDA_GONE_JOB=0` | a job worker may wait for ever for the lock of an object that is gone (the usual engine's: the object is looked at first, and its job left out) |
 | `LEONIDA_SCRIPT_READS=0` | what a script reads through nothing ends the game, where this engine's own guard (`LEONIDA_NATIVE_SCRIPT_NULL`) has no answer (the usual engine's: the value is 0 at 49 places of the interpreter, and two copies onto the script's stack leave zeros) |
 | `LEONIDA_SCRIPT_GUARD=0` | a part of an object that goes between two looks at it (`+0x19bb7f5`) ends the game (the usual engine's guard, asked after this engine's own; the crashes of the scripts are only all back with this, `LEONIDA_SCRIPT_READS=0` and `LEONIDA_NATIVE_SCRIPT_NULL=0`) |
 | `LEONIDA_NATIVE_TABLES_STAY=0` | the nine volumes of curves that hardly ever change are filled in every frame, as the engine has it (`again.rs`, "Tables that stay") |
@@ -2311,6 +2387,7 @@ once when something is made is none of these (a pipeline: the shorter programs),
 | `LEONIDA_NATIVE_HITS_CUT=0` | the calls made of what rays hit stay as the engine's program made them; by itself they are held to what a card does in time (`hits.rs`) |
 | `LEONIDA_NATIVE_PARTICLES_BOUND=0` | the program of the screen's particles (`186de5778eb555c8`) is dispatched with whatever count the engine has, not with 65,535 groups along an axis at the most and none past 2^20 (`runaway.rs`; dispatches whose numbers the card reads are the engine's either way) |
 | `LEONIDA_NATIVE_LAMP_SHADOWS=0` | with "Ray-traced local shadows" above Low the pack's own seven programs of the lamps' shadows run, as they did: the lighting reads the root of the visibility (`renewed.rs`, "The lamps' shadows") |
+| `LEONIDA_NATIVE_SUN_STAYS_LOW=0` | on a card of the Radeon RX 6000's generation under Windows the sun's ray traced shadows are what the player chose, and not low whatever he chose ("The sun's shadows stay low on an RX 6000"). Such cards were lost with them: to find out whether a mend holds. `LEONIDA_NATIVE_SUN_LEAVES` is the other switch for that, one at a time |
 | `LEONIDA_NATIVE_SUN_LEAVES=0`, `=checked` | on AMD's cards three of the sun's ray traced shadows take a leaf as its whole card, as the title does, or ask first whether the places they read the leaf from show what is read ("Leaves in the sun's shadows"). For a card that is lost there, to find out why; by itself the pack's own run |
 | `LEONIDA_NATIVE_RR_SCREEN_RAYS=0` | with Ray Reconstruction, mirrored rays do not look at the picture first, and what they hit is not lit as the picture is, as it was: a lit sign is missing in the puddle before it (`rr/filters.rs`) |
 | `LEONIDA_NATIVE_RR_ENDLESS=0` | with Ray Reconstruction, a mirrored sample that is endlessly bright is black, as it was, not the brightest the picture holds (`rr/energy.rs`) |
@@ -2455,6 +2532,7 @@ once when something is made is none of these (a pipeline: the shorter programs),
 | `LEONIDA_NATIVE_RENDER_RAYS=0` | no structures for rays are built: all are empty |
 | `LEONIDA_NATIVE_RENDER_ROWS_ASKED=0` | every row is carried to the title, as it was. Without it the rows of textures the game made without a processor view (function at 0x29134B0, water query targets excepted) are not carried to the title, until it asks for that view (`rows_asked.rs`; lines "rows asked") |
 | `LEONIDA_NATIVE_WRITTEN_PARTS=0`, `=check` | large buffers the engine fills in part only are copied whole at each unlock, as they were; or it is looked at whether anything had changed behind what was copied, and the `buffers:` line says how often (`written.rs`) |
+| `LEONIDA_NATIVE_OWN_AT_ONCE=0` | a small picture that the title keeps writing in memory of its own is waited for by what reads it, and not taken along in its list (`small.rs`; "Work that is done only once") |
 | `LEONIDA_NATIVE_LISTS_NEAR=0` | a list in the title's own memory that a vertex program reads itself, by an address the title sets, is read over the bus, and not copied to the card before the draw (`transfer.rs`, `list_near`: the lights of the city at night are 25 such lists; 0.21 ms a frame less, give or take 0.11, where this is from, on an RTX 5080) |
 | `LEONIDA_NATIVE_RENDER_TABLES_WHOLE=0` | the engine fills the tables its passes share entry by entry, and each entry is told of twice ("Copies of records") |
 | `LEONIDA_NATIVE_RENDER_LOOK_ONCE=0` | each round looks at every persistent slot that shows a texture, also at those found right before and not written since |

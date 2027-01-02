@@ -3881,19 +3881,9 @@ fn a_second_table_that_is_gone_is_told_of() {
     d.rec.segment();
 }
 
-/// Something comes for a lasting slot while a list is open. A call that names the slot itself has it from then on, by a copy in the list's own heap, and not by what was copied
-/// before; a dispatch that waits for it has what it waited for. The next list finds it in the slot.
-#[test]
-fn what_comes_while_a_list_is_open_is_bound_from_a_copy() {
-    use super::super::files_tiles::{self as tiles, tests as painted};
-    use super::super::plan::{Reads, ranges};
-    let Some(mut d) = Desk::new("comes", &[], &[]) else { return };
-    let files = d.r.views.files.clone();
-    let shape = painted::described(3, 256, 256, 1, 1, 28);
-    let (mut texels, _) = painted::painted(&tiles::layout(&shape).expect("a layout"), 3);
-    let address = texels.as_ptr() as u64;
-    let layout = d.layout(4, &[], &[], &[]);
-    let roots = Roots::at([TABLE_A, 0xff, 0xff, 0xff]);
+/// The plan of a program that names the first entry of a table by its number.
+fn names_one_entry() -> (super::super::plan::Plan, StagePlan) {
+    use super::super::plan::ranges;
     let entries = vec![(TABLE_A, 0)];
     let plan = Plan { slot_ranges: ranges(&entries), slot_entries: entries, system: None, stages: Vec::new(), dwords: 0, inputs: false };
     let stage = StagePlan {
@@ -3913,6 +3903,23 @@ fn what_comes_while_a_list_is_open_is_bound_from_a_copy() {
         half_ranges: Vec::new(),
         asks: Default::default(),
     };
+    (plan, stage)
+}
+
+/// Something comes for a lasting slot while a list is open. A call that names the slot itself has it from then on, by a copy in the list's own heap, and not by what was copied
+/// before; a dispatch that waits for it has what it waited for. The next list finds it in the slot.
+#[test]
+fn what_comes_while_a_list_is_open_is_bound_from_a_copy() {
+    use super::super::files_tiles::{self as tiles, tests as painted};
+    use super::super::plan::Reads;
+    let Some(mut d) = Desk::new("comes", &[], &[]) else { return };
+    let files = d.r.views.files.clone();
+    let shape = painted::described(3, 256, 256, 1, 1, 28);
+    let (mut texels, _) = painted::painted(&tiles::layout(&shape).expect("a layout"), 3);
+    let address = texels.as_ptr() as u64;
+    let layout = d.layout(4, &[], &[], &[]);
+    let roots = Roots::at([TABLE_A, 0xff, 0xff, 0xff]);
+    let (plan, stage) = names_one_entry();
     let views = [0u32, 1].map(|e| Ask { entry: e, at: e as u16, slot: TABLE_A, how: Ask::SHIFT });
     let reads = Reads::of(2, &views);
     // SAFETY: the context's thread.
@@ -3986,6 +3993,334 @@ fn what_comes_while_a_list_is_open_is_bound_from_a_copy() {
     d.quiet();
 }
 
+/// Eight texels of the first level of a picture of 128x72 with seven, and four of the fourth.
+const READS_SMALL: &str = "
+    Texture2D<uint> picture : register(t0, space2);
+    RWByteAddressBuffer o : register(u4, space1);
+    [numthreads(1, 1, 1)] void main() {
+        for (uint i = 0; i < 8; i++) o.Store(4 * i, picture.Load(int3(i * 17, i * 10, 0)));
+        for (uint j = 0; j < 4; j++) o.Store(32 + 4 * j, picture.Load(int3(j * 5, j * 2, 3))); }";
+
+/// A small picture that the title writes again and again in memory of its own, in place 60, and a program that reads it. Nobody brings it to the card but who calls the files' threads.
+struct SmallPicture {
+    shape: [u32; 14],
+    memory: Vec<u8>,
+    program: usize,
+}
+
+impl SmallPicture {
+    fn new(name: &str) -> Option<(Desk, SmallPicture)> {
+        let code = compiled("cs_6_0", READS_SMALL)?;
+        let data = Data { srvs: vec![[0, u32::from(TABLE_A), 0, 2]], roots: [vec![], vec![], vec![ROOT_UAV]], ..Data::of(COMPUTE) }.written();
+        let mut d = Desk::new(name, &[(0x54, 3, 0, data, code)], &[Object { programs: vec![(5, 0x54)], parts: vec![] }])?;
+        let shape = super::super::files_tiles::tests::described(3, 128, 72, 1, 7, 42);
+        let memory = vec![0; super::super::files_tiles::layout(&shape).expect("a layout").size as usize];
+        let table = d.layout(1, &[(6, 0)], &[], &[]);
+        let program = d.m.take(0x130);
+        put(program + 0xe8, table);
+        put(program + 0x108, [TABLE_A, 0xff, 0xff, 0xff]);
+        put(program + 0x112, [ROOT_UAV, 1]);
+        put(program + 0x120, 1usize);
+        d.set(at::PROGRAM, program);
+        let p = SmallPicture { shape, memory, program };
+        p.shown(&d, 60);
+        d.r.views.files.settle();
+        Some((d, p))
+    }
+    fn address(&self) -> u64 {
+        self.memory.as_ptr() as u64
+    }
+    fn shown(&self, d: &Desk, place: u32) {
+        let (mut desc, at) = ([0; 16], self.address());
+        (desc[0], desc[1], desc[2], desc[5], desc[10], desc[11]) = (42, 4, 0x1688, 7, at as u32, (at >> 32) as u32);
+        d.r.views.describe(place, &Says::Placed { unordered: false, resource: self.shape, desc });
+    }
+    fn painted(&self, n: u32) -> (Vec<u8>, std::collections::BTreeMap<(u32, u32), Vec<u8>>) {
+        use super::super::files_tiles::{layout, tests::painted};
+        painted(&layout(&self.shape).unwrap(), n)
+    }
+    /// The title writes it for the `n`th time, and says so.
+    fn write(&mut self, d: &Desk, n: u32) {
+        let now = self.painted(n).0;
+        self.memory.copy_from_slice(&now);
+        d.r.views.files.memory_written(self.address());
+    }
+    /// What the program finds in the `n`th.
+    fn holds(&self, n: u32) -> Vec<u32> {
+        let parts = self.painted(n).1;
+        let texel = |level: u32, x: usize, y: usize| {
+            let at = 4 * (y * (128 >> level) + x);
+            u32::from_le_bytes(parts[&(level, 0)][at..at + 4].try_into().unwrap())
+        };
+        (0..8).map(|i| texel(0, i * 17, i * 10)).chain((0..4).map(|j| texel(3, j * 5, j * 2))).collect()
+    }
+    /// The open list reads what place 60 shows, and puts what it finds at `to`.
+    fn reads(&self, d: &mut Desk, to: u64) {
+        let record = d.record(60);
+        self.reads_record(d, record, to);
+    }
+    fn reads_record(&self, d: &mut Desk, record: usize, to: u64) {
+        d.set(at::PROGRAM, self.program);
+        d.set(Pipe::Compute.values().3, to);
+        d.bind(0, 6, record);
+        d.raise(engine::table_bits(0));
+        // SAFETY: the context is as the engine leaves it before a dispatch, and this is its thread.
+        unsafe { d.rec.dispatch([1, 1, 1], None) };
+    }
+    /// The same by a view that the engine wrote for this dispatch alone.
+    fn reads_by_its_own_view(&self, d: &mut Desk, to: u64) {
+        use super::super::records;
+        let object = api::plain(self.shape, self.address());
+        let record = records::of_object(false, Name::of(object), Some(&[42, 4, 0x1688, 0, 0, 7, 0, 0, 0, 0]), 0).expect("a record");
+        let record = d.m.of(record);
+        self.reads_record(d, record, to);
+    }
+    /// What a list of its own reads.
+    fn read(&self, d: &mut Desk) -> Vec<u32> {
+        self.reads(d, RESULTS);
+        d.results(12)
+    }
+    /// The title has written it so often that it is one it keeps writing.
+    fn is_kept_written(&self, d: &Desk) {
+        (0..super::super::files_card::small::KEEPS).for_each(|_| d.r.views.files.memory_written(self.address()));
+    }
+    /// The first who wants to take it along finds no texture for it. There are some after this.
+    fn is_wanted(&mut self, d: &mut Desk, n: u32) {
+        self.is_kept_written(d);
+        self.write(d, n);
+        // SAFETY: the context's thread.
+        assert!(unsafe { d.rec.begin() });
+        d.rec.bring(60, false);
+        assert_eq!(d.r.views.files.small_counts(), [0, 0, 0, 1]);
+        d.r.views.files.settle();
+    }
+}
+
+/// How often somebody waited for a texture so far, and how often in vain.
+fn waits(d: &Desk) -> [u64; 2] {
+    d.r.views.waited_so_far()
+}
+
+/// A dispatch reads a small picture that the title has just written and that nobody has brought to the card: it finds that very write, and waits for nobody. Its rows are laid out once,
+/// however many lists read it.
+#[test]
+fn a_list_takes_the_small_picture_it_reads_along() {
+    let Some((mut d, mut p)) = SmallPicture::new("along") else { return };
+    p.write(&d, 1);
+    d.r.views.files.settle();
+    assert_eq!(p.read(&mut d), p.holds(1));
+    p.is_wanted(&mut d, 2);
+    assert_eq!((p.read(&mut d), waits(&d)), (p.holds(2), [0, 0]));
+    for n in 3..6 {
+        p.write(&d, n);
+        assert!(d.r.views.is_coming(60));
+        assert_eq!([p.read(&mut d), p.read(&mut d)], [p.holds(n), p.holds(n)], "write {n}");
+    }
+    assert_eq!((waits(&d), d.r.views.files.small_counts()), ([0, 0], [6, 3, 3, 1]));
+    // It comes as it always did, and is read from its slot then.
+    d.r.views.files.settle();
+    assert_eq!((p.read(&mut d), d.r.views.files.small_counts()[0]), (p.holds(5), 6));
+    // None of the textures of a list is another one's before those lists are through. Then nobody has them, though no other list was begun.
+    let free = |d: &Desk| d.r.views.files.small_textures(60);
+    let different = d.r.views.kept_along().into_iter().collect::<std::collections::HashSet<_>>().len();
+    assert_eq!((different, free(&d)), (6, (32, 26)));
+    let frames = |d: &Desk| (0..=super::super::views::FRAMES).for_each(|_| d.r.frame());
+    frames(&d);
+    assert_eq!((d.r.views.kept_along().len(), free(&d)), (0, (32, 32)));
+    // A list may be open for many frames. What it took is its own until then, and until the card is through with it from there on.
+    p.write(&d, 6);
+    p.reads(&mut d, RESULTS);
+    frames(&d);
+    assert_eq!(free(&d), (32, 31));
+    assert_eq!((d.results(12), d.r.views.kept_along().len(), free(&d)), (p.holds(6), 1, (32, 31)));
+    frames(&d);
+    assert_eq!(free(&d), (32, 32));
+    d.quiet();
+}
+
+/// In one list: two dispatches without a write between them read the same texture, and one behind a write finds that.
+#[test]
+fn a_write_between_two_dispatches_of_a_list_is_seen_by_the_second() {
+    let Some((mut d, mut p)) = SmallPicture::new("between") else { return };
+    p.is_wanted(&mut d, 1);
+    d.rec.end();
+    let lists = d.ran.lock().unwrap().tokens.len();
+    p.write(&d, 2);
+    p.reads(&mut d, RESULTS);
+    p.reads(&mut d, RESULTS + 64);
+    assert_eq!(d.r.views.files.small_counts(), [1, 1, 1, 1]);
+    p.write(&d, 3);
+    p.reads(&mut d, RESULTS + 128);
+    let got = d.results(48);
+    assert_eq!([&got[..12], &got[16..28], &got[32..44]], [&p.holds(2)[..], &p.holds(2), &p.holds(3)]);
+    assert_eq!((waits(&d), d.r.views.files.small_counts(), d.ran.lock().unwrap().tokens.len()), ([0, 0], [2, 2, 2, 1], lists + 1));
+    d.quiet();
+}
+
+/// Who reads the picture by a view that the engine wrote for this one draw does not wait either, and finds the last write. In one list he has the texture that those have who read it
+/// from a lasting slot. Where no texture is free he waits for it as before.
+#[test]
+fn a_view_of_one_draw_takes_the_picture_along_too() {
+    let Some((mut d, mut p)) = SmallPicture::new("one draw") else { return };
+    let files = d.r.views.files.clone();
+    p.is_kept_written(&d);
+    p.write(&d, 1);
+    std::thread::scope(|s| {
+        let brings = s.spawn(|| {
+            let since = Instant::now();
+            while !files.somebody_waits() {
+                assert!(since.elapsed() < Duration::from_secs(20), "nobody waits");
+                std::thread::yield_now();
+            }
+            files.settle();
+        });
+        p.reads_by_its_own_view(&mut d, RESULTS);
+        brings.join().expect("he brings it");
+    });
+    assert_eq!((d.results(12), files.small_counts()), (p.holds(1), [0, 0, 0, 1]), "there was no texture yet");
+    // Nobody brings it from here on.
+    for n in 2..4 {
+        p.write(&d, n);
+        p.reads_by_its_own_view(&mut d, RESULTS);
+        p.reads(&mut d, RESULTS + 64);
+        p.reads_by_its_own_view(&mut d, RESULTS + 128);
+        let got = d.results(48);
+        assert_eq!([&got[..12], &got[16..28], &got[32..44]], [&p.holds(n)[..]; 3], "write {n}");
+    }
+    assert_eq!(files.small_counts(), [2, 2, 2, 1], "one texture for each list");
+    // Once it is there it is read from where it is.
+    files.settle();
+    p.reads_by_its_own_view(&mut d, RESULTS);
+    assert_eq!((d.results(12), files.small_counts()), (p.holds(3), [2, 2, 2, 1]));
+    d.quiet();
+}
+
+/// A list finds the picture as one before it did, or a newer one, and never an older: though an older one has come to the slot meanwhile, though somebody has waited in vain for it,
+/// and also for work that waits for nothing.
+#[test]
+fn no_list_finds_an_older_picture_than_one_before_it() {
+    let Some((mut d, mut p)) = SmallPicture::new("never older") else { return };
+    let files = d.r.views.files.clone();
+    p.write(&d, 1);
+    files.settle();
+    p.is_wanted(&mut d, 2);
+    // The third is laid out for the slot when the title writes the fourth.
+    p.write(&d, 3);
+    files.lay_one();
+    p.write(&d, 4);
+    assert_eq!(p.read(&mut d), p.holds(4));
+    files.once();
+    assert!(d.r.views.is_coming(60), "the fourth is on its way");
+    assert_eq!(p.read(&mut d), p.holds(4), "the third has come to the slot");
+    // Somebody waits in vain, and nobody waits for it after that.
+    d.r.views.bring(60, None);
+    assert!(!d.r.views.is_coming(60) && waits(&d) == [0, 1]);
+    assert_eq!(p.read(&mut d), p.holds(4));
+    // Draws wait for nothing. They find the picture in a ready table, and in one that is put together.
+    let (plan, stage) = names_one_entry();
+    let cells = vec![Cell { record: d.record(60) as u64, slot: 60, lasting: true, ..EMPTY }];
+    let layout = d.layout(4, &[], &[], &[]);
+    // SAFETY: the context's thread.
+    assert!(unsafe { d.rec.begin() });
+    d.rec.tables[0][0] = Table { layout, run: 60, stamp: 1 << 40 | 60, ..Default::default() };
+    d.rec.tables[0][1] = Table { layout, run: NONE, cells: cells.clone(), stamp: 5, ..Default::default() };
+    let taken = files.small_counts()[0];
+    let words = [0, 1].map(|i| {
+        // SAFETY: tables of lasting records, on the context's thread.
+        let at = unsafe { d.rec.words(0, i, TABLE_A, false, &plan, 0, &stage) };
+        u32::from_le_bytes(d.gpu.read_buffer(&d.r.views.tables.resource, at, 4).try_into().unwrap())
+    });
+    assert!(words[0] > SYSTEM && words[0] == words[1], "{words:?}");
+    assert_eq!((files.small_counts()[0], waits(&d)), (taken + 1, [0, 1]), "one for both");
+    // A dispatch behind them takes the next write along. A draw behind that, with the same table, finds what the dispatch did.
+    p.write(&d, 5);
+    d.rec.bring(60, true);
+    let newest = d.rec.newest(60);
+    // SAFETY: as above.
+    let at = unsafe { d.rec.words(0, 1, TABLE_A, false, &plan, 0, &stage) };
+    let word = u32::from_le_bytes(d.gpu.read_buffer(&d.r.views.tables.resource, at, 4).try_into().unwrap());
+    assert!(newest != words[1] && word == newest, "{words:?}, {newest}, {word}");
+    d.rec.end();
+    // In a list where nothing was before it, the draw with the table that is put together takes the picture along itself.
+    // SAFETY: as above.
+    assert!(unsafe { d.rec.begin() });
+    d.rec.tables[0][1] = Table { layout, run: NONE, cells: cells.clone(), stamp: 6, ..Default::default() };
+    let taken = files.small_counts()[0];
+    // SAFETY: as above.
+    unsafe { d.rec.words(0, 1, TABLE_A, false, &plan, 0, &stage) };
+    assert_eq!((files.small_counts()[0], waits(&d)), (taken + 1, [0, 1]));
+    // In the next frame the slot itself shows what had come until then. A draw with a ready table, which names that slot, takes what is written after that along.
+    files.settle();
+    next_frame(&mut d);
+    assert!(!d.rec.heap.is_behind(60));
+    d.rec.tables[0][0] = Table { layout, run: 60, stamp: 1 << 40 | 60, ..Default::default() };
+    p.write(&d, 6);
+    // SAFETY: as above.
+    let at = unsafe { d.rec.words(0, 0, TABLE_A, false, &plan, 0, &stage) };
+    assert_eq!((at == Views::table(60, false), files.small_counts()[0], waits(&d)), (false, taken + 2, [0, 1]));
+    d.rec.end();
+    files.settle();
+    assert_eq!(p.read(&mut d), p.holds(6));
+    d.quiet();
+}
+
+/// What a slot showed before is not taken along for what it shows now.
+#[test]
+fn only_the_picture_a_slot_shows_now_is_taken_along() {
+    let Some((mut d, mut p)) = SmallPicture::new("another") else { return };
+    let files = d.r.views.files.clone();
+    p.is_wanted(&mut d, 1);
+    p.write(&d, 2);
+    assert_eq!(p.read(&mut d), p.holds(2));
+    // A large one of the title's in its place, which it writes as well.
+    let large = super::super::files_tiles::tests::described(3, 256, 256, 1, 1, 42);
+    let memory = vec![7u8; super::super::files_tiles::layout(&large).unwrap().size as usize];
+    let at = memory.as_ptr() as u64;
+    let mut desc = [0; 16];
+    (desc[0], desc[1], desc[2], desc[5], desc[10], desc[11]) = (42, 4, 0x1688, 1, at as u32, (at >> 32) as u32);
+    d.r.views.describe(60, &Says::Placed { unordered: false, resource: large, desc });
+    files.settle();
+    files.memory_written(at);
+    p.write(&d, 3);
+    assert!(d.r.views.is_coming(60) && d.r.views.to_take_along(60).is_none());
+    files.settle();
+    // And back again.
+    p.shown(&d, 60);
+    p.write(&d, 4);
+    assert_eq!(p.read(&mut d), p.holds(4));
+    // A view of it that is written while it is on its way is no reason to wait.
+    p.write(&d, 5);
+    p.shown(&d, 60);
+    assert!(d.r.views.is_coming(60));
+    assert_eq!((p.read(&mut d), waits(&d)), (p.holds(5), [0, 0]));
+    d.quiet();
+}
+
+/// On Intel's cards no mesh pipeline may be in place when something is recorded behind it ([`mesh_rest`]). A mesh draw looks its views up while that of the one before still stands there:
+/// what the list takes along then comes behind a plain pipeline.
+#[test]
+fn no_mesh_pipeline_stands_in_front_of_what_a_list_takes_along() {
+    use super::super::card::{Intel, TEST_INTEL};
+    TEST_INTEL.set(Some(Intel::First));
+    let made = SmallPicture::new("behind a mesh");
+    TEST_INTEL.set(None);
+    let Some((mut d, mut p)) = made else { return };
+    assert!(d.r.mesh_rest.is_some());
+    p.is_wanted(&mut d, 1);
+    d.rec.mesh = true;
+    d.rec.bring(60, false);
+    assert!(d.rec.mesh, "nothing was recorded");
+    p.write(&d, 2);
+    d.rec.bring(60, false);
+    assert!(!d.rec.mesh && d.rec.newest(60) > SYSTEM);
+    d.rec.mesh = true;
+    d.rec.bring(60, false);
+    assert!(d.rec.mesh, "the list has it already");
+    d.rec.mesh = false;
+    d.rec.end();
+    d.quiet();
+}
+
 /// A table filled from the same numbers as in the frame before is left as it is. It is filled again when one of them is another, when somebody else had it
 /// opened, and for another number of groups.
 #[test]
@@ -4011,7 +4346,8 @@ fn a_table_that_stands_is_not_filled_again() {
     put(program + 0x120, 1usize);
     d.set(at::PROGRAM, program);
     d.bind(1, 4, d.record(40));
-    let numbers = d.m.take(0xa90);
+    // (In 64 KiB that are wholly theirs, for the card is shown no less than that. Of a small block in the heap, the pages beside it may be nobody's.)
+    let numbers = d.m.take(2 << 16).next_multiple_of(1 << 16);
     d.constants(3, numbers as u64, 0xa90);
     d.set(Pipe::Compute.values().3, RESULTS);
     d.write(RESULTS, &[0]);
