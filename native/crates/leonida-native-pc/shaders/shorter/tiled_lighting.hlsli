@@ -5,6 +5,8 @@
 // a9a0b814cd938ec0 defines SCATTER_LAYER: materials with a thin layer that lets light through, a second lobe of the sun and of every
 // light.
 // 48e74d16cbfa45e3 and 1702071f810bed34 are the same two WITHOUT_SUN. What they bind stands at other registers.
+// OTHER_CARDS: as the packs of AMD's and Intel's cards bind it, all alike. They hand in no nought, so the shifts stand a word earlier; some views
+// have another register, some none, and some that have none with NVIDIA's cards have one.
 //
 // Written to hold few values at a time and to wait seldom. The loop over the lights is most of the program, and what a pixel keeps at
 // the widest place anywhere decides how many pixels the card has in work at once.
@@ -23,11 +25,23 @@
 
 #include "view_heap_layout.hlsli"
 
+#if defined(OTHER_CARDS) && !defined(QUAD_MASK)
+cbuffer UserData : register(b0, space0) { uint4 ud[4]; };
+#else
 cbuffer UserData : register(b0, space0) { uint4 ud[5]; };
+#endif
 // Behind the title's own words: the quad mask, where there is one; a nought, added to the row of each constant, for some reads at a row the program
 // names give stale values on NVIDIA's cards; and by how many bytes each raw view begins before the title's buffer.
 static uint zero;
+#ifdef OTHER_CARDS
+// (Only NVIDIA's driver needs the nought.)
+#define ZERO 0u
 #ifdef QUAD_MASK
+#define SHIFTS ud[4].x
+#else
+#define SHIFTS ud[3].w
+#endif
+#elif defined(QUAD_MASK)
 #define ZERO ud[4].x
 #define SHIFTS ud[4u + zero].y
 #else
@@ -43,11 +57,21 @@ ByteAddressBuffer table_list : register(t252, space1);
 
 #ifdef WITHOUT_SUN
 // (STENCILS: as what the pack has the picture of the stencils declared.)
+#if defined(OTHER_CARDS) && !defined(QUAD_MASK)
+#define AT(nvidia, others) register(t##others, space2)
+cbuffer Water : register(b131, space1) { float4 water_rows[4096]; };    // table 0 entry 180
+#else
+#define AT(nvidia, others) register(t##nvidia, space2)
+#endif
 cbuffer Camera : register(b130, space1) { float4 camera_rows[4096]; };  // table 1 entry 12
 ByteAddressBuffer scene : register(t128, space1);             // table 0 entry 24
 ByteAddressBuffer view : register(t129, space1);              // table 1 entry 4
-ByteAddressBuffer sky : register(t7, space2);                 // table 0 entry 22
+ByteAddressBuffer sky : AT(7, 6);                             // table 0 entry 22
+#if defined(OTHER_CARDS) && defined(QUAD_MASK)
+ByteAddressBuffer sun : register(t5, space2);                 // table 1 entry 0
+#else
 ByteAddressBuffer sun : register(t131, space1);               // table 1 entry 0
+#endif
 ByteAddressBuffer rim : register(t130, space1);               // table 0 entry 44
 
 ByteAddressBuffer lights : register(t0, space2);              // table 0 entry 27: 512 bytes a light
@@ -55,48 +79,66 @@ ByteAddressBuffer spot_ends : register(t1, space2);           // table 0 entry 1
 ByteAddressBuffer light_colors : register(t2, space2);        // table 0 entry 30
 ByteAddressBuffer shadow_slots : register(t3, space2);        // table 1 entry 3
 ByteAddressBuffer materials : register(t4, space2);           // table 0 entry 7
+#if !defined(OTHER_CARDS) || !defined(QUAD_MASK)
 ByteAddressBuffer material_ids : register(t5, space2);        // table 0 entry 42
+#endif
+#if defined(OTHER_CARDS) && !defined(QUAD_MASK)
+ByteAddressBuffer exposure : register(t132, space1);          // table 0 entry 21
+#else
 ByteAddressBuffer exposure : register(t6, space2);            // table 0 entry 21
-ByteAddressBuffer sun_power : register(t8, space2);           // table 0 entry 29
-Texture2D<float4> round_light_map : register(t9, space2);     // table 0 entry 100
-Texture2D<uint4> shadow_tiles : register(t10, space2);        // table 0 entry 121
-Texture2D<uint4> shadow_texels : register(t11, space2);       // table 0 entry 145
-Texture2D<float4> fill_depths : register(t13, space2);        // table 0 entry 110
-Texture3D<uint4> light_grid : register(t12, space2);          // table 1 entry 10
-Texture2D<float4> ripples : register(t14, space2);            // table 0 entry 155
-Texture2D<float4> ripples_bend : register(t15, space2);       // table 0 entry 84
-Texture2D<float4> back_pages : register(t16, space2);         // table 0 entry 93
-Texture1D<float4> air_map : register(t32, space2);            // table 0 entry 153
-Texture2D<STENCILS> stencils : register(t17, space2);         // table 0 entry 54
-Texture2D<float4> water_far_b : register(t18, space2);        // table 0 entry 55
-Texture2D<float4> mirrors : register(t19, space2);            // table 0 entry 57
-Texture2D<uint4> wet_rows : register(t20, space2);            // table 0 entry 61
-Texture2D<float4> water_far_a : register(t21, space2);        // table 0 entry 67
-Texture2D<float4> gbuffer_albedo : register(t22, space2);     // table 0 entry 73
-Texture2D<float4> gbuffer_shiny : register(t24, space2);      // table 0 entry 94
-Texture2D<float4> water_near_a : register(t25, space2);       // table 0 entry 116
-Texture2D<float4> depths_now : register(t26, space2);         // table 0 entry 124
-Texture2D<float4> gbuffer_marks : register(t27, space2);      // table 0 entry 125
-Texture2D<float4> sky_around : register(t28, space2);         // table 0 entry 126
-Texture2D<float4> fit_map : register(t29, space2);            // table 0 entry 132
-Texture2D<float4> open_directions : register(t30, space2);    // table 0 entry 134
-Texture2D<float4> gbuffer_look : register(t31, space2);       // table 0 entry 146
-Texture2D<float4> water_near_b : register(t33, space2);       // table 0 entry 156
-Texture2D<float4> insides : register(t34, space2);            // table 0 entry 160
-Texture2D<float4> fill_half : register(t36, space2);          // table 1 entry 9
+#endif
+ByteAddressBuffer sun_power : AT(8, 7);                       // table 0 entry 29
+Texture2D<float4> round_light_map : AT(9, 8);                 // table 0 entry 100
+Texture2D<uint4> shadow_tiles : AT(10, 9);                    // table 0 entry 121
+Texture2D<uint4> shadow_texels : AT(11, 10);                  // table 0 entry 145
+Texture2D<float4> fill_depths : AT(13, 12);                   // table 0 entry 110
+Texture3D<uint4> light_grid : AT(12, 11);                     // table 1 entry 10
+Texture2D<float4> ripples : AT(14, 13);                       // table 0 entry 155
+Texture2D<float4> ripples_bend : AT(15, 14);                  // table 0 entry 84
+Texture2D<float4> back_pages : AT(16, 15);                    // table 0 entry 93
+Texture1D<float4> air_map : AT(32, 31);                       // table 0 entry 153
+Texture2D<STENCILS> stencils : AT(17, 16);                    // table 0 entry 54
+Texture2D<float4> water_far_b : AT(18, 17);                   // table 0 entry 55
+Texture2D<float4> mirrors : AT(19, 18);                       // table 0 entry 57
+Texture2D<uint4> wet_rows : AT(20, 19);                       // table 0 entry 61
+Texture2D<float4> water_far_a : AT(21, 20);                   // table 0 entry 67
+Texture2D<float4> gbuffer_albedo : AT(22, 21);                // table 0 entry 73
+Texture2D<float4> gbuffer_shiny : AT(24, 23);                 // table 0 entry 94
+Texture2D<float4> water_near_a : AT(25, 24);                  // table 0 entry 116
+Texture2D<float4> depths_now : AT(26, 25);                    // table 0 entry 124
+Texture2D<float4> gbuffer_marks : AT(27, 26);                 // table 0 entry 125
+Texture2D<float4> sky_around : AT(28, 27);                    // table 0 entry 126
+Texture2D<float4> fit_map : AT(29, 28);                       // table 0 entry 132
+Texture2D<float4> open_directions : AT(30, 29);               // table 0 entry 134
+Texture2D<float4> gbuffer_look : AT(31, 30);                  // table 0 entry 146
+Texture2D<float4> water_near_b : AT(33, 32);                  // table 0 entry 156
+Texture2D<float4> insides : AT(34, 33);                       // table 0 entry 160
+Texture2D<float4> fill_half : AT(36, 35);                     // table 1 entry 9
 #else
 ByteAddressBuffer scene : register(t128, space1);             // table 0 entry 24
 ByteAddressBuffer view : register(t129, space1);              // table 1 entry 4
 ByteAddressBuffer sky : register(t130, space1);               // table 0 entry 22
 ByteAddressBuffer sun : register(t131, space1);               // table 1 entry 0
+#if defined(OTHER_CARDS) && defined(QUAD_MASK)
+ByteAddressBuffer rim : register(t5, space2);                 // table 0 entry 44
+#else
 ByteAddressBuffer rim : register(t132, space1);               // table 0 entry 44
+#endif
+#if defined(OTHER_CARDS) && !defined(QUAD_MASK)
+cbuffer Clouds : register(b130, space1) { float4 cloud_rows[4096]; };   // table 1 entry 11
+cbuffer Camera : register(b131, space1) { float4 camera_rows[4096]; };  // table 1 entry 12
+#endif
 
 ByteAddressBuffer lights : register(t0, space2);              // table 0 entry 27: 512 bytes a light
 ByteAddressBuffer spot_ends : register(t1, space2);           // table 0 entry 10
 ByteAddressBuffer light_colors : register(t2, space2);        // table 0 entry 30
 ByteAddressBuffer shadow_slots : register(t3, space2);        // table 1 entry 3
+#if defined(OTHER_CARDS) && defined(QUAD_MASK)
+ByteAddressBuffer material_ids : register(t4, space2);        // table 0 entry 42
+#else
 ByteAddressBuffer materials : register(t4, space2);           // table 0 entry 7
 ByteAddressBuffer material_ids : register(t5, space2);        // table 0 entry 42
+#endif
 ByteAddressBuffer exposure : register(t6, space2);            // table 0 entry 21
 ByteAddressBuffer sun_power : register(t7, space2);           // table 0 entry 29
 Texture2D<float4> round_light_map : register(t8, space2);     // table 0 entry 100
@@ -148,14 +190,30 @@ uint begins(uint n) { return (SHIFTS >> (28u - 2u * n)) & 12u; }
 uint scene_begins() { return (SHIFTS & 3u) << 2u; }
 uint view_begins() { return SHIFTS & 12u; }
 #ifdef WITHOUT_SUN
+#if defined(OTHER_CARDS) && !defined(QUAD_MASK)
+uint sky_begins() { return begins(6u); }
+uint exposure_begins() { return (SHIFTS >> 6u) & 12u; }
+static const uint SUN_POWER = 7u;
+#else
 uint sky_begins() { return begins(7u); }
-uint sun_begins() { return (SHIFTS >> 4u) & 12u; }
-uint rim_begins() { return (SHIFTS >> 2u) & 12u; }
+uint exposure_begins() { return begins(6u); }
 static const uint SUN_POWER = 8u;
+#endif
+#if defined(OTHER_CARDS) && defined(QUAD_MASK)
+uint sun_begins() { return begins(5u); }
+#else
+uint sun_begins() { return (SHIFTS >> 4u) & 12u; }
+#endif
+uint rim_begins() { return (SHIFTS >> 2u) & 12u; }
 #else
 uint sky_begins() { return (SHIFTS >> 2u) & 12u; }
+uint exposure_begins() { return begins(6u); }
 uint sun_begins() { return (SHIFTS >> 4u) & 12u; }
+#if defined(OTHER_CARDS) && defined(QUAD_MASK)
+uint rim_begins() { return begins(5u); }
+#else
 uint rim_begins() { return (SHIFTS >> 6u) & 12u; }
+#endif
 static const uint SUN_POWER = 7u;
 #endif
 
@@ -173,15 +231,52 @@ float4 constants(uint word, uint row)
     return asfloat(b.Load4(select(in_heap, word << 4u, 0u) + (row << 4u)));
 }
 
-// Where the camera stands.
-float3 camera()
-{
-#ifdef WITHOUT_SUN
-    return camera_rows[12u + zero].xyz;
+// Rows of the camera, the clouds and the water, by the word of their table where they have no register.
+#if defined(WITHOUT_SUN) || (defined(OTHER_CARDS) && !defined(QUAD_MASK))
+float4 camera_row(uint word, uint row) { return camera_rows[row + zero]; }
 #else
-    return constants(table_word(1u, 12u), 12u).xyz;
+float4 camera_row(uint word, uint row) { return constants(word, row); }
 #endif
+#if defined(OTHER_CARDS) && !defined(QUAD_MASK) && !defined(WITHOUT_SUN)
+float4 cloud_row(uint word, uint row) { return cloud_rows[row]; }
+#else
+float4 cloud_row(uint word, uint row) { return constants(word, row); }
+#endif
+#if defined(OTHER_CARDS) && !defined(QUAD_MASK) && defined(WITHOUT_SUN)
+float4 water_row(uint word, uint row) { return water_rows[row]; }
+#else
+float4 water_row(uint word, uint row) { return constants(word, row); }
+#endif
+
+// Where the camera stands.
+float3 camera() { return camera_row(table_word(1u, 12u), 12u).xyz; }
+
+// A raw buffer of a table that has no register: its view, and by how many bytes that begins before the title's buffer.
+ByteAddressBuffer table_view(uint table, uint entry)
+{
+    const uint word = table_word(table, entry);
+    return ResourceDescriptorHeap[min(select((int)word < 0, HEAP_VIEW_SLOT, word & 0x0fffffffu), NULL_SLOT)];
 }
+uint table_view_begins(uint table, uint entry)
+{
+    const uint word = table_word(table, entry);
+    return select((int)word < 0, word << 4u, (word >> 26u) & 12u);
+}
+
+// The kinds of materials, and the list that names each material's.
+#if defined(OTHER_CARDS) && defined(QUAD_MASK) && !defined(WITHOUT_SUN)
+ByteAddressBuffer kinds() { return table_view(0u, 7u); }
+uint kinds_begin() { return table_view_begins(0u, 7u); }
+uint material_ids_word(uint at) { return material_ids.Load(at + begins(4u)); }
+#elif defined(OTHER_CARDS) && defined(QUAD_MASK)
+ByteAddressBuffer kinds() { return materials; }
+uint kinds_begin() { return begins(4u); }
+uint material_ids_word(uint at) { return table_view(0u, 42u).Load(at + table_view_begins(0u, 42u)); }
+#else
+ByteAddressBuffer kinds() { return materials; }
+uint kinds_begin() { return begins(4u); }
+uint material_ids_word(uint at) { return material_ids.Load(at + begins(5u)); }
+#endif
 
 // A light's own texture: the view heap's slot in the light's record.
 uint light_slot(uint i) { return min(i & 0x00ffffffu, TITLE_LIMIT); }
@@ -795,10 +890,10 @@ float3 water_takes(Pixel p, uint at)
         {
             const uint word = table_word(0u, 180u);
             const float2 from_camera = p.at.xy - camera().xy;
-            const float4 far = constants(word, 0u);
+            const float4 far = water_row(word, 0u);
             at_far = from_camera - far.xy;
             at_far = float2(over(at_far.x, far.z), mad(-at_far.y, rcp(far.w), 1.0f));
-            const float4 near = constants(word, 1u);
+            const float4 near = water_row(word, 1u);
             at_near = from_camera - near.xy;
             at_near = float2(over(at_near.x, near.z), mad(-at_near.y, rcp(near.w), 1.0f));
             const float2 half_size = near.zw * 0.5f;
@@ -1002,13 +1097,13 @@ void add_sun(inout Pixel p, float shadow, uint stencil, uint material, uint kept
     const float3 map = asfloat(sky.Load3(1996u + at_sky));
     const float3 d = asfloat(sky.Load3(236u + at_sky));
     const float4 how = asfloat(sky.Load4(264u + at_sky));             // two roughnesses, then two strengths
-    const float bright = asfloat(exposure.Load(8u + begins(6u)));
+    const float bright = asfloat(exposure.Load(8u + exposure_begins()));
     p.marks = marks_of(stencil, material, kept, options, kind, rooms);
 
     // The sky's light from the sun's side is made of harmonics in seven slices.
     const float2 at_slices = mad(map.z, p.at.xy, map.xy);
-    const float4 across = constants(rows, 33u), down = constants(rows, 34u), deep = constants(rows, 35u);
-    const float height = p.at.z - constants(camera_word, 12u).z;
+    const float4 across = cloud_row(rows, 33u), down = cloud_row(rows, 34u), deep = cloud_row(rows, 35u);
+    const float height = p.at.z - camera_row(camera_word, 12u).z;
     const float4 h0 = sky_slices.SampleLevel(s0, float3(at_slices, 0.0f), 0.0f);
     const float4 h1 = sky_slices.SampleLevel(s0, float3(at_slices, 1.0f), 0.0f);
     const float4 h2 = sky_slices.SampleLevel(s0, float3(at_slices, 2.0f), 0.0f);
@@ -1183,7 +1278,7 @@ void add_lights(Pixel p, uint words, inout Sums sums)
     }
 }
 
-uint material_id(uint material) { return (material_ids.Load(material * 48u + 12u + begins(5u)) >> 16u) << 5u; }
+uint material_id(uint material) { return (material_ids_word(material * 48u + 12u) >> 16u) << 5u; }
 
 PixelOut main(noperspective float4 pos : SV_Position)
 {
@@ -1226,7 +1321,7 @@ PixelOut main(noperspective float4 pos : SV_Position)
         p.px = mad(px.y, 65536u, px.x);
         // A material names a kind, a kind says more.
         const uint material = (byte_of(mark.w) << 8u) | byte_of(mark.z);
-        const uint kind_at = material_id(material) + begins(4u);
+        const uint kind_at = material_id(material) + kinds_begin();
         // The normal, folded into a square of 12 bits a side.
         {
             const uint bits = (byte_of(look.z) << 8u) | byte_of(look.y);
@@ -1257,7 +1352,7 @@ PixelOut main(noperspective float4 pos : SV_Position)
 #ifdef SCATTER_LAYER
         p.layer = saturate(select((byte_of(kept) & 31u) == 27u, 0.06666667f * (float)((byte_of(shiny.w) >> 4u) & 15u), shiny.w) * (1.0f - mark.y));
 #endif
-        const uint kind = materials.Load(kind_at + 4u), rooms = materials.Load(kind_at + 24u);
+        const uint kind = kinds().Load(kind_at + 4u), rooms = kinds().Load(kind_at + 24u);
 
 #ifndef WITHOUT_SUN
         const float shadow = sun_shadow(px, shadow_here, tile, raw_depth);
@@ -1282,9 +1377,9 @@ PixelOut main(noperspective float4 pos : SV_Position)
         planes = asfloat(view.Load2(52u + at_view));
         const float4 whole = asfloat(view.Load4(68u + at_view));
         size = whole.xy;
-        bright = asfloat(exposure.Load2(begins(6u)));
+        bright = asfloat(exposure.Load2(exposure_begins()));
         const float shut = asfloat(sky.Load(552u + sky_begins()));
-        kind_at = material_id(material) + begins(4u);
+        kind_at = material_id(material) + kinds_begin();
 
         const float nv = facing(p.n, to_pixel(p));
         const float2 uv = whole.zw * (0.5f + (float2)px);
@@ -1311,7 +1406,7 @@ PixelOut main(noperspective float4 pos : SV_Position)
         four = mad(texels.yw, 65536u, texels.xz & 65535u);
         const float3 opened = open_directions.Load(int3((uint2)((float2)asuint(pass_row(33).xy) * uv), 0)).xyz;
         from_camera = p.at - camera();
-        kind = select(material == 65535u, 0u, materials.Load(kind_at + 4u));
+        kind = select(material == 65535u, 0u, kinds().Load(kind_at + 4u));
         [branch] if ((stencil_of(p.marks) & 3u) == 1u || (kind & 2u) != 0u)
         {
             const uint at_rim = rim_begins();
@@ -1320,7 +1415,8 @@ PixelOut main(noperspective float4 pos : SV_Position)
                 const float4 deep = asfloat(rim.Load4(144u + at_rim));
                 const float3 turned = asfloat(rim.Load3(164u + at_rim));
                 // (Whether the exponent is nought is asked of its bits. A question of numbers is `fast` here, a driver may leave it out, and where the surface is
-                // seen straight on the logarithm is endless: nought times that is no number. What is too small to be normal is nought, as the cards take it.)
+                // seen straight on the logarithm is endless: nought times that is no number. What is too small to be normal is nought, as the cards take it,
+                // and so is minus nought.)
                 const bool flat = (asuint(deep.w) & 0x7f800000u) == 0u;
                 const float at_edge = mad(turned.y - turned.x, exp2(select(flat, 0.0f, deep.w * log2(saturate(1.0f - nv)))), turned.x);
                 part = (saturate(turned.z + p.n.z) * mad(deep.z - deep.y, saturate(over(depth, deep.x)), deep.y)) * at_edge;
@@ -1380,7 +1476,7 @@ PixelOut main(noperspective float4 pos : SV_Position)
     const float glow = select(material == 65535u, 0.0f, (1.0f - pass_row(30).w) * byte_share(kind >> 24u));
     [branch] if (asuint(glow) != 0u)
     {
-        const float phase = asfloat(materials.Load(kind_at + 20u));
+        const float phase = asfloat(kinds().Load(kind_at + 20u));
         const float seconds = asfloat(scene.Load(1544u + scene_begins()));
         const float near = mad(pass_row(13).x, depth, pass_row(13).y);
         const float turns = mad(pass_row(11).x, seconds, phase + from_camera.x);

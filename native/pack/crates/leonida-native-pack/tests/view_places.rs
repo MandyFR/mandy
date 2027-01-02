@@ -1,4 +1,4 @@
-//! Which programs an NVIDIA card's PC makes anew since their places in the heap of views end, by whole packs of made-up programs. (One test: the card is one
+//! Which programs an NVIDIA card's PC makes otherwise since their places in the heap of views end, by whole packs of made-up programs. (One test: the card is one
 //! for the whole process.)
 #[path = "../../leonida-native-shader/tests/page_boundaries/page_boundary_input.rs"]
 #[allow(dead_code)]
@@ -26,16 +26,16 @@ fn container(code: &[u32], has: bool) -> Vec<u8> {
 }
 
 #[test]
-fn an_nvidia_card_alone_makes_anew_what_works_out_places_in_the_heap() {
+fn every_card_ends_what_works_out_places_in_the_heap() {
     if std::env::vars().any(|(name, _)| name.starts_with("LEONIDA_NATIVE_SHADER_")) {
         return;
     }
-    // (The second has the heap and takes nothing from it: made anew for nothing, and comes out as it was.)
+    // (The second has the heap and takes nothing from it.)
     let programs = [(0x11, container(&ADDS, true)), (0x12, container(&[], true)), (0x13, container(&[], false))];
     let nvidia = Card { nvidia: true, amd: false, rdna2: false, rdna3: false, intel: false, lanes: 32, rays: true, barycentrics: true };
     let amd = Card { nvidia: false, amd: true, lanes: 64, ..nvidia };
     let at = std::env::temp_dir().join(format!("leonida-pack-places-{}", std::process::id()));
-    for (card, anew) in [(nvidia, 2), (Card { nvidia: false, intel: true, ..nvidia }, 0), (Card { nvidia: false, ..nvidia }, 0), (amd, 0)] {
+    for card in [nvidia, Card { nvidia: false, intel: true, ..nvidia }, Card { nvidia: false, ..nvidia }, amd] {
         let of = |name: &str, before| {
             let work = at.join(format!("work-{name}"));
             std::fs::create_dir_all(&work).unwrap();
@@ -45,10 +45,9 @@ fn an_nvidia_card_alone_makes_anew_what_works_out_places_in_the_heap() {
             (out, went.taken)
         };
         let old = of("old", None).0;
-        if !card.amd {
-            assert_eq!(of("behind-6", Some((old.as_path(), 6))).1, programs.len() - anew, "{card}: behind a pack of number 6");
-        }
-        assert_eq!(of("behind-7", Some((old.as_path(), 7))).1, programs.len(), "{card}: behind one of this number");
+        // (Number 8 changed every program on every card.)
+        assert_eq!(of("behind-7", Some((old.as_path(), 7))).1, 0, "{card}: behind a pack of number 7");
+        assert_eq!(of("behind-8", Some((old.as_path(), 8))).1, programs.len(), "{card}: behind one of this number");
         // The place has an end on every card: with none asked for the program is another, and one that takes nothing from the heap is not.
         set_card(card);
         let code = |n: usize| program(programs[n].0, &programs[n].1, false).into_iter().next().unwrap().map(|made| made.code).ok().unwrap();

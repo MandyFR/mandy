@@ -316,6 +316,8 @@ pub(crate) struct Module {
     /// Every lane that runs takes part in wave operations: not a pixel program, whose helper
     /// lanes do not ([`opt::VALUES`]).
     no_helper_lanes: bool,
+    /// The signature id of a pixel program's place on the screen, where it takes that in ([`opt::lean`], `fractions.rs`).
+    place: Option<i64>,
     /// Blocks of a pixel program whose quads run together, as the lowering knows ([`opt::lean`]).
     whole_quad: std::collections::HashSet<usize>,
     /// Several lanes were put in one thread ([`weave`]): the clean-up drops the side of a choice nothing is known of, which that leaves where a copy
@@ -327,6 +329,11 @@ impl Module {
     /// Block `b` of a pixel program runs for whole quads.
     pub fn mark_whole_quad(&mut self, b: usize) {
         self.whole_quad.insert(b);
+    }
+
+    /// Says which element a pixel program's place on the screen is.
+    pub fn set_place(&mut self, element: Option<usize>) {
+        self.place = element.map(|n| n as i64);
     }
 
     /// Says that the program has no helper lanes (every stage but the pixel's).

@@ -316,6 +316,10 @@ its own they are used, and nothing moves. Where it has none they come from the n
 from no such change stays as it is. `LEONIDA_NATIVE_LAYER_GRADIENTS=0` leaves all of them to the card. The programs for every other card are the same byte for
 byte.
 
+Half of these reads are at a coordinate that comes from above as it is. What the block above takes of it, one pixel's less another's, is the number the card has for it where the quad is
+whole: so there is no choice between the two (`LEONIDA_NATIVE_SHADER_CHANGES_ONCE`). Reads at one place in one block choose once, and a value whose changes were taken further up is not
+asked for again, which spares three reads across the quad each time.
+
 Behind a pack of number 6 or before every pixel program that asks a quad for a level is made again, for only the translation says which ones change.
 
 On NVIDIA's cards the renderer has a shorter program of its own in the place of some of the pack's (`leonida-native-pc`, `src/render/shorter/list.rs`), and no mend
@@ -326,10 +330,10 @@ that all four pixels of a quad take together, for they ask their neighbours firs
 program has the fault stand in `general_mends.rs`, and a test of the renderer's asks each of the shorter programs for a word about each of them. Where a program
 gives a reason in the place of its name for it, the reason is the word of whoever read the source: the test sees only that one is needed.
 
-## The clean-up on AMD's cards
+## The clean-up on the other cards
 
-NVIDIA's programs get a clean-up of their own behind the usual one (`emit::set_lean`, `opt/lean.rs`). AMD's get parts of it (`emit::set_lean_parts`, `opt/lean/parts.rs`), each with a
-switch: `LEONIDA_NATIVE_SHADER_LEAN_` and the word below, `0` off, `1` on. `render.pack` for another card comes out byte for byte as before.
+NVIDIA's programs get a clean-up of their own behind the usual one (`emit::set_lean`, `opt/lean.rs`). Every other card's get parts of it (`emit::set_lean_parts`,
+`opt/lean/parts.rs`), each with a switch: `LEONIDA_NATIVE_SHADER_LEAN_` and the word below, `0` off, `1` on. AMD's had them first; no part asks for an AMD card.
 
 | Part | What it does | Instructions, `amd-64-later` |
 | --- | --- | --- |
@@ -349,9 +353,38 @@ Each part is exact: no float is folded, joined or reordered on the word of the `
 * What the other cards' clean-up does besides is named with its reason at the top of `opt/lean/parts.rs`.
 * Every view keeps its bound, in the lists of the tables as in the title's heap: RX 7000 cards were lost at reads past the heap's end (`emit/shader.rs`, `VIEW_LIMIT`).
 
-What `emit::set_radeon` asks for stays behind every part: a handle that says its place differs between the lanes goes on saying so, a view that differs and one that does not keep a
-place each, and no branch is on a negated condition. The tests of `opt/lean/waves_tests.rs` run random programs as waves of 32 and of 64 lanes, and each lane stores what it did.
-No Radeon was at hand: what it is worth in a frame is not known.
+What `emit::set_radeon` and `emit::set_intel` ask for stays behind every part: a handle that says its place differs between the lanes goes on saying so, a view that differs and one
+that does not keep a place each, no branch is on a negated condition, a byte is taken alone, and a fence before a group's memory stays where it is. The tests of
+`opt/lean/waves_tests.rs` run random programs as waves of 32 and of 64 lanes, and each lane stores what it did. Neither a Radeon nor an Arc was at hand: what it is worth in a frame is
+not known.
+
+## What is done once
+
+What the console did twice because it had to, a program can do once (`emit/bitcode/opt/sides.rs`, and what is named below):
+
+* **In front of a branch** (`LEONIDA_NATIVE_SHADER_ONCE_AHEAD`): a read both sides make at one place, with what its place is worked out from. No lane reads what it did not read before.
+  Only for a branch the lanes may take differently: those of one side waited while the others read, and then read the same. A view comes along only where both sides open it alike.
+* **Behind it** (`LEONIDA_NATIVE_SHADER_ONCE_BEHIND`): what both sides end with alike, of operands that may differ and are joined. Only where that makes fewer instructions, the joins among
+  them, or spares a read at the price of a few joins.
+* **In front of the rounds** of a mesh program (`LEONIDA_NATIVE_SHADER_ONCE_FOR_ROUNDS`; NVIDIA alone, for only there 128 threads are 32 that go round four times): which instance and which
+  part of the mesh the group draws, how many vertices that has and where they lie. Each of these reads waits for the one before, and each round made all of them again. Nothing in such a
+  program writes to memory. It goes in front only where the group's first thread comes to it for certain, so no group reads what it did not read before. A branch the whole group takes
+  alike goes with both of its sides; where one of them does something of each vertex' own, the same is asked in front of the rounds too, and what the sides read for the group is read there.
+  And where a group may have no vertex at all, what one with some reads stands in front behind that question.
+* **The question whether a thread of a mesh program has a vertex** (`LEONIDA_NATIVE_SHADER_OUTPUTS_ONCE`): the console's programs ask it to make the vertex, go on to the triangles, and ask it
+  again to hand the vertex on. In between some thirty numbers wait in registers, halves of them packed in pairs, joined with noughts for the threads that have none. What is handed on goes to
+  where it is made: outputs may come in any order. That the two questions are one shows once the one between them (is the count nought, or more than a group may have?) is answered by how
+  small and how large a field of seven bits and one more can be.
+* **Bits of a word** (`LEONIDA_NATIVE_SHADER_FIELDS_ONCE`, `opt/lean/fields.rs`): a triangle's corners come out of memory in seven bits each, are laid out in ten for the console's export, and
+  are read out of that again; halves are packed in pairs and unpacked. Each is one shift and one mask of the word that was read.
+* **A row of a table** (`LEONIDA_NATIVE_SHADER_ROWS_ONCE`, `opt/lean/tables.rs`): the console loads a material's eight colours into registers and has an instruction that takes one by its
+  number. Here that was eight reads, and seven questions for each part of the colour. The place of the one that is wanted is worked out as the places of the eight were.
+  Not on AMD's cards, which read at one place for all lanes at little cost and at a place of each lane's own at more.
+* **A killed pixel's numbers** (`LEONIDA_NATIVE_SHADER_KILLS_FORGOTTEN`, `opt/lean/killed.rs`) are not made at all: the console takes its lane out of the mask, so each register written
+  behind that keeps what it held, and here each of them was a choice. A killed pixel writes no target and no depth. Only what its quad asks for, what goes to memory, what the program's way
+  and the place of a read hang on stays as it was. And what kills a pixel is said once, not again in front of each target.
+* **A fraction** (`LEONIDA_NATIVE_SHADER_FRACTIONS_PLAIN`, `opt/lean/fractions.rs`) is not compared with one where the number cannot be below nought: only there can a card give one, which
+  the console never does. The noise the game makes of a pixel's place takes two at a time.
 
 ## What an AMD compiler has no register for
 
@@ -372,7 +405,7 @@ no memory, after a fifth of a second. In 69 starts with such a card and driver w
 far as can be told. RTX 50 cards with the same drivers take them, and so do newer drivers. The same drivers take the programs from an earlier port's classic way, whose converter does not
 run the clean-up that the pack's programs get (`emit::set_lean`). Which of its steps it is was not found out: no such card was at hand.
 
-AMD's packs have the 32 twice as well since their programs get parts of that clean-up (`refused_on`). No Radeon was seen to refuse one.
+Every other card's pack has the 32 twice as well, since its programs get parts of that clean-up. No Radeon and no Arc was seen to refuse one.
 
 So the pack has these programs twice: as they are, and as form 3 without that clean-up (`emit::without_lean`), with the same bindings. The renderer takes the second when the driver
 refuses the first (PC_RENDER.md, "When the driver's compiler crashes").

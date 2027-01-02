@@ -198,6 +198,7 @@ mod stuck;
 pub(crate) mod submit;
 mod suns_rays;
 pub(crate) mod targets;
+mod taken_in;
 mod targets_ahead;
 pub(crate) mod textures;
 mod unlocker;

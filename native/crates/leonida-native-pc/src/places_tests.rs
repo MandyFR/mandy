@@ -115,6 +115,7 @@ fn the_usual_engines_fixes_find_their_places_behind_this_engines() {
         SAID.lock().unwrap().clear();
         let host = leonida_native_usual::Host { end: |_| {}, updates: render::reflex::sees_updates(), weather: leonida_native_usual::Weather::Ours, rays: false, without_rays: || {}, screen_peak: || None, peak_is_chosen: || Some(false) };
         leonida_native_usual::install(base, host);
+        engine::finish(base);
     }
     let said = SAID.lock().unwrap();
     for (level, line) in said.iter() {
@@ -124,6 +125,8 @@ fn the_usual_engines_fixes_find_their_places_behind_this_engines() {
     assert!(refused.is_empty(), "{refused:#?}");
     // (One that has no table for the build says nothing.)
     assert!(said.iter().any(|(_, line)| line.contains("an empty pool of jobs is no wait without end")));
+    // (It compares a function in which a call is ours later on.)
+    assert!(said.iter().any(|(_, line)| line.contains("a frame that is begun is not reset")));
     assert!(render::reflex::sees_updates());
     // And none of them stands where the renderer has its own.
     for (rva, code) in render::places_of_ours() {
