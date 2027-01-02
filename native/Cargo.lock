@@ -381,6 +381,8 @@ dependencies = [
  "anyhow",
  "blake3",
  "iced-x86",
+ "leonida-core",
+ "leonida-loader",
  "leonida-native-core",
  "leonida-native-pe",
  "leonida-native-tracy",

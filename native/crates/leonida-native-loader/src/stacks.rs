@@ -5,7 +5,7 @@
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::ops::Range;
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 
 use windows_sys::Wdk::System::Threading::{
     NtQueryInformationThread, ThreadBasicInformation, ThreadQuerySetWin32StartAddress,
@@ -27,10 +27,6 @@ use crate::crash::{Held, MAX_FRAMES, WithinLimits, diagnostic_read, locate, unwi
 
 /// So much of a stack is copied at the most. (Some of the game's functions have more than 256 KiB on it.)
 const COPIED: usize = 512 << 10;
-
-/// Had by whoever stops a thread here: two that stop each other would never go on. It is taken before the stop, so nobody who has it is stopped by another
-/// one of us. (Others stop threads too, and do not ask for it: what puts an online session's hooks in has a lock of its own, and so may a mod.)
-static STOPS: Mutex<()> = Mutex::new(());
 
 /// Reads `LEONIDA_NATIVE_STACKS` and, if set, starts a thread that logs every
 /// thread's stack at each listed time (seconds from now).
@@ -142,7 +138,7 @@ impl Thread {
     /// for good. That goes for following the stack as well: to find whose code an address is Windows takes the lock of its table of modules, and a thread
     /// that is just loading one has it. So the stack is copied here and followed by [`follow`].
     fn copied(&self, context: &mut Aligned, room: &mut [u8]) -> Option<Range<usize>> {
-        let _alone = STOPS.lock().unwrap_or_else(|e| e.into_inner());
+        let _alone = leonida_core::stops::alone();
         // SAFETY: stops and lets go on a thread that is not this one. Windows looks itself whether what is read there can be read.
         unsafe {
             if SuspendThread(self.handle) == u32::MAX {
@@ -573,24 +569,40 @@ mod tests {
     /// Runs `looks`, of which each one counts in [`LOOKED`], in a process of its own, which ends itself if it stands: nobody else could. The clock does not
     /// tell that on a PC that is full of work. A thread nobody looks at does: it goes on while no look ends any more.
     fn in_a_process_of_its_own(looks: impl FnOnce()) {
+        use std::os::windows::io::AsRawHandle;
         use std::process::{Command, Stdio};
         use std::time::{Duration, Instant};
-        use windows_sys::Win32::System::Threading::TerminateProcess;
+        use windows_sys::Win32::Foundation::FILETIME;
+        use windows_sys::Win32::System::Threading::{GetProcessTimes, TerminateProcess};
         const ALONE: &str = "LEONIDA_NATIVE_TEST_ALONE";
         const STANDS: i32 = 77;
         if std::env::var_os(ALONE).is_none() {
             let name = std::thread::current().name().unwrap().to_owned();
             let mut it = Command::new(std::env::current_exe().unwrap());
             let mut it = it.args(["--exact", &name]).env(ALONE, "1").stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
-            let began = Instant::now();
+            // (What stops all threads there stops the one that would say so as well. Then it uses no processor any more; one that only gets none has some now
+            // and then.)
+            let used = |it: &std::process::Child| {
+                let none = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+                let mut times = [none; 4];
+                let [a, b, kernel, user] = &mut times;
+                // SAFETY: a process of ours, and four times to write.
+                assert!(unsafe { GetProcessTimes(it.as_raw_handle(), a, b, kernel, user) } != 0);
+                times.map(|t| (t.dwHighDateTime, t.dwLowDateTime))
+            };
+            let (began, mut before, mut since) = (Instant::now(), used(&it), Instant::now());
             let ended = loop {
                 if let Some(ended) = it.try_wait().unwrap() {
                     break ended;
                 }
-                if began.elapsed() > Duration::from_secs(20 * 60) {
+                let now = used(&it);
+                if now != before {
+                    (before, since) = (now, Instant::now());
+                }
+                if since.elapsed() > Duration::from_secs(120) || began.elapsed() > Duration::from_secs(20 * 60) {
                     it.kill().unwrap();
                     it.wait().unwrap();
-                    panic!("it did not end, and did not say that it stands");
+                    panic!("everybody there stands for good, or it did not end");
                 }
                 std::thread::sleep(Duration::from_millis(20));
             };
@@ -682,6 +694,66 @@ mod tests {
                 scope.spawn(|| looks(0));
                 scope.spawn(|| looks(1));
             });
+        });
+    }
+
+    /// What puts hooks in while the game runs (`leonida_loader::patch_live`, for an online session) stops every other thread for a moment, and whoever looks
+    /// at a stack stops one. If each stopped the other, the whole game would stand.
+    #[test]
+    fn who_looks_and_what_puts_hooks_in_both_go_on() {
+        use std::sync::atomic::AtomicBool;
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READ, VirtualAlloc};
+        static IDS: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
+        static ENOUGH: AtomicBool = AtomicBool::new(false);
+        in_a_process_of_its_own(|| {
+            let there = std::sync::Barrier::new(3);
+            let begins = |me: usize| {
+                // SAFETY: a plain query.
+                IDS[me].store(unsafe { GetCurrentThreadId() }, SeqCst);
+                there.wait();
+                let others = [1, 2].map(|n| Thread::open(IDS[(me + n) % 3].load(SeqCst)).expect("it is there"));
+                there.wait();
+                others
+            };
+            let looks = |me: usize| {
+                let (others, mut frames, mut deep) = (begins(me), Vec::new(), 0);
+                for n in 0..1_000 {
+                    others[n % 2].stack(&mut frames);
+                    deep = deep.max(frames.len());
+                    LOOKED.fetch_add(1, SeqCst);
+                }
+                assert!(deep > 3, "{deep}: no stack was followed");
+            };
+            let puts_in = || {
+                begins(2);
+                // (A page nobody runs. Twenty bytes are more than one exchange takes: they are written with all threads stopped.)
+                // SAFETY: memory of our own.
+                let at = unsafe { VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READ) } as usize;
+                let (mut there, mut next, mut times) = ([0u8; 20], [0x90; 20], 0);
+                while !ENOUGH.load(SeqCst) {
+                    // SAFETY: bytes of that page, which no thread runs.
+                    match unsafe { leonida_loader::patch_live(at, &there, &next) } {
+                        Ok(()) => {
+                            std::mem::swap(&mut there, &mut next);
+                            times += 1;
+                        }
+                        // (One that looks had no processor for ten seconds: that is this PC's, and nothing was written.)
+                        Err(leonida_loader::DetourError::Others(_)) => {}
+                        Err(e) => panic!("{e}"),
+                    }
+                    LOOKED.fetch_add(1, SeqCst);
+                }
+                times
+            };
+            let times = std::thread::scope(|scope| {
+                let writes = scope.spawn(puts_in);
+                let lookers = [0, 1].map(|me| scope.spawn(move || looks(me)));
+                let ends = lookers.map(|looker| looker.join());
+                ENOUGH.store(true, SeqCst);
+                ends.into_iter().for_each(|end| end.unwrap());
+                writes.join().unwrap()
+            });
+            assert!(times > 10, "{times}: hardly anything was written beside the looks");
         });
     }
 
