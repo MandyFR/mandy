@@ -57,7 +57,8 @@ const PACK: &str = "render.pack";
 /// that blend the reflections' rays keep the console's rule for one of endless light;
 /// the march through the fog is ours for fifteen of its 32 kinds of tile;
 /// every program of an AMD card's is cleaned up in part, `emit::set_lean_parts`, and its loops leave by their own end.)
-/// (8: on NVIDIA's cards the march through the fog is ours for two more kinds of tile, which thick mist is made of: two of the sixteen with the height ramps.)
+/// (8: on NVIDIA's cards the march through the fog is ours for two more kinds of tile, which thick mist is made of: two of the sixteen with the height ramps;
+/// and on every card what the programs did twice they do once, `pack/README.md`.)
 const PACK_IS: u32 = 8;
 /// What spares the driver of one kind of card (the word begins so), by the switch of the converter that takes it off and its name here; for every card
 /// (no word) what a player may not want in the picture. `make-pack` reads the switches itself; a pack made with one off is another pack ([`without`]).
@@ -120,9 +121,10 @@ const SPARED: &[(&str, &str, &str)] = &[
 /// (Intel's: a pack of number 6 made while that number was in the making has not the typed counts, and is made again whole. Behind one of number 5 this
 /// changes nothing: that is gone on from as by any other card. The same once more for every card: such a pack may be without the programs behind the
 /// reflections that take no colour of a ray that was not traced, and no later number would name them. The first that fits a card counts.)
-/// (And once more for every card: a pack from when number 7 was in the making may be without a part of what that number changed.)
+/// (And once more for every card: a pack from when number 7 was in the making may be without a part of what that number changed. And one from when number 8
+/// was: this line stands in front of every other of that number.)
 const AGAIN: &[(u32, &str, &str)] =
-    &[(3, "amd-64-rdna2", ".1"), (3, "amd-64-later", ".1"), (5, "amd-64-later", ".1"), (6, "intel-", ".2"), (6, "", ".1"), (7, "", ".1")];
+    &[(8, "", ".6"), (3, "amd-64-rdna2", ".1"), (3, "amd-64-later", ".1"), (5, "amd-64-later", ".1"), (6, "intel-", ".2"), (6, "", ".1"), (7, "", ".1")];
 /// In front of what the launcher shows of a start that takes minutes: `@progress <shaders | pipelines> <done> <of so many> <seconds left>`, the one
 /// form it reads. Its own process says so with this variable.
 const PROGRESS: &str = "@progress ";
@@ -1412,7 +1414,7 @@ mod tests {
         }
     }
 
-    /// A pack from when its number, 6 or 7, was in the making is not gone on from, on any card. The finished ones of 6 and 7 are, and one of number 5,
+    /// A pack from when its number, 6, 7 or 8, was in the making is not gone on from, on any card. The finished ones of 6 and 7 are, and one of number 5,
     /// on every card.
     #[test]
     fn a_pack_from_when_its_number_was_in_the_making_is_made_again() {
@@ -1423,7 +1425,8 @@ mod tests {
             (pack_is_there(&at.0, &made_for("1.0", kind, PACK_IS, "")), earlier(&at.0, "1.0", kind, ""))
         };
         let cards = ["intel-32", "nvidia-32", "amd-64-later"];
-        assert_eq!(cards.map(|kind| [is(kind, "7"), is(kind, "7.1"), is(kind, "8")]), [[(false, None), (false, Some(7)), (true, None)]; 3]);
+        assert_eq!(cards.map(|kind| [is(kind, "7"), is(kind, "7.1"), is(kind, "8")]), [[(false, None), (false, Some(7)), (false, None)]; 3]);
+        assert_eq!(cards.map(|kind| is(kind, "8.6")), [(true, None); 3]);
         for kind in ["intel-32", "intel-32-without-rays", "intel-32-without-barycentrics"] {
             assert_eq!([is(kind, "6"), is(kind, "6.1"), is(kind, "6.2")], [(false, None), (false, None), (false, Some(6))], "{kind}");
             assert_eq!(is(kind, "5"), (false, Some(5)), "{kind}");
