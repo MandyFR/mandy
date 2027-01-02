@@ -10,8 +10,9 @@
 //!
 //! The longer the line, the more time a frame has ([`has`]), and with so many jobs in it nobody waits ([`MANY`], unless it is said).
 //!
-//! While the card's memory is short ([`crate::render::card_memory_short`]) nobody waits: what a job gives back comes later by as many frames as it waits. With
-//! 7,000 MB on an RTX 5090 two drives had 1.4 % fewer frames a second with the wait, and not fewer hitches.
+//! While the card's memory is short ([`crate::render::card_memory_short`]) nobody waits, so on a card that is nearly always
+//! full this does nothing. Without that rule, with 7,000 MB on an RTX 5090, two drives had 1.4 % fewer frames a second with the wait, and more hitches. Why is
+//! not known; what a job gives back comes later by as many frames as it waits.
 //!
 //! While the title loads behind a black picture, and in a few other places, it lets a job have any number of textures; nobody waits then either.
 //!
@@ -64,6 +65,8 @@ static SUMS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 static MOSTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// Since the last line: the most frames a job was kept in line ([`late`]), and the most jobs in line behind one.
 static WAITED: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+/// The last job that was left for the next frame; 0: it was taken.
+static LEFT: AtomicUsize = AtomicUsize::new(0);
 /// The jobs that were in line when a frame had had its time, and the first frame each of them might have begun in.
 static HELD: Mutex<Vec<(usize, u32)>> = Mutex::new(Vec::new());
 
@@ -206,8 +209,9 @@ pub(super) unsafe fn over(job: usize, began: Instant, textures: u32, first: usiz
     WAITED[1].fetch_max(line as u32, Relaxed);
     // SAFETY: as above.
     let largest = unsafe { AtomicU32::from_ptr((base + place::LARGEST) as *mut u32) }.load(Relaxed);
+    let left = LEFT.compare_exchange(job, 0, Relaxed, Relaxed).is_ok();
     // SAFETY: a job of the title's, by the caller.
-    if unsafe { ((job + place::FROM) as *const u32).read() } > frame {
+    if left && unsafe { ((job + place::FROM) as *const u32).read() } > frame {
         // (It was left for the next frame, and taken all the same: the title wants all of them now.)
         _ = SUMS[3].fetch_update(Relaxed, Relaxed, |left| left.checked_sub(1));
     }
@@ -215,7 +219,10 @@ pub(super) unsafe fn over(job: usize, began: Instant, textures: u32, first: usiz
         // SAFETY: by the caller.
         match unsafe { leave(first, frame, crate::render::card_memory_short()) } {
             Next::Nobody => {}
-            Next::Waits => _ = SUMS[3].fetch_add(1, Relaxed),
+            Next::Waits => {
+                LEFT.store(first, Relaxed);
+                SUMS[3].fetch_add(1, Relaxed);
+            }
             Next::TooMany => _ = SUMS[4].fetch_add(1, Relaxed),
             Next::Short => _ = SUMS[5].fetch_add(1, Relaxed),
         }
