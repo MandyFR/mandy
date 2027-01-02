@@ -90,6 +90,8 @@ windows = { workspace = true, features = [
 ] }
 
 [dev-dependencies]
+# The allocator of the library the game begins in, for what `system/stays.rs` says of it.
+mimalloc.workspace = true
 windows = { workspace = true, features = ["Win32_UI_WindowsAndMessaging"] }
 
 [lints]

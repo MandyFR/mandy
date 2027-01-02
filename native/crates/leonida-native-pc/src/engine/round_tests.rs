@@ -4,6 +4,7 @@ use std::thread::sleep;
 use super::*;
 
 const MS: u64 = 1_000_000;
+const DRIVER: usize = slow::On::Driver as usize;
 
 thread_local! {
     /// It is on for this thread, with books of its own.
@@ -30,7 +31,6 @@ fn new_books() -> &'static Books {
     rate_is_known();
     let books: &'static Books = Box::leak(Box::new(Books::new()));
     books.on.store(true, Relaxed);
-    books.sets.store(true, Relaxed);
     books.waits.store(true, Relaxed);
     books
 }
@@ -177,14 +177,14 @@ fn a_round_has_the_job_it_slept_for_longest_and_what_held_that_up() {
             game.does(&mine, 0, Duration::ZERO, || ());
             done.send(0).unwrap();
             goes_to_sleep.recv().unwrap();
-            // It stands for 20 ms, and then a program is slow to set, and it waits twice, the second time around something asked of Windows.
+            // It stands for 20 ms, and then it waits twice, the second time around something asked of Windows, and the driver takes long twice.
             game.does(&mine, 1, ms(20), || {
                 let mut mine = mine.borrow_mut();
-                mine.set(5 * MS);
-                mine.set(2 * MS);
                 mine.note(3, 0, 4 * MS);
                 asks(&mut mine, "a new texture", "a test", 14 << 20, 11 * MS, 13 * MS);
                 mine.note(2, 10 * MS, 16 * MS);
+                mine.note(DRIVER, 20 * MS, 25 * MS);
+                mine.note(DRIVER, 26 * MS, 28 * MS);
                 sleep(ms(20));
             });
             done.send(1).unwrap();
@@ -216,7 +216,7 @@ fn a_round_has_the_job_it_slept_for_longest_and_what_held_that_up() {
     assert!(late.job.ran.is_some_and(|ran| of(ran) < of(late.job.done - late.job.began)), "it slept all the time: {late:?}");
     let kinds = late.job.noted.kinds;
     assert_eq!((kinds[3], kinds[2], kinds[ASKED]), ((4 * MS, 1), (4 * MS, 1), (2 * MS, 1)), "what was asked of Windows is not in the wait around it");
-    assert_eq!((late.job.noted.sets.2, late.job.noted.asked.map(|a| (a.what, a.bytes))), (2, Some(("a new texture", 14 << 20))));
+    assert_eq!((kinds[DRIVER], late.job.noted.asked.map(|a| (a.what, a.bytes))), ((7 * MS, 2), Some(("a new texture", 14 << 20))));
     assert!(of(round.main) >= 2.9 && of(round.listed) >= 1.9 && of(round.own) >= 5.9 && of(round.end) >= 3.9, "{round:?}");
     // What the engine did behind the end is the next round's, in the same phase.
     let next = way.borrow().round;
@@ -229,7 +229,7 @@ fn a_round_has_the_job_it_slept_for_longest_and_what_held_that_up() {
     assert!(round.ran > 0 && of(round.ran) < 25.0, "it slept nearly all the time, and what it worked before is not the round's: {round:?}");
     assert!(round.done >= late.job.done - round.first && usual == round.done, "{round:?}");
     assert!(round.took() >= round.slept + round.own + round.main + round.listed, "{round:?}");
-    // 20 ms until the view's lists were there, 7 setting programs and 10 of waits: that has a name, and what it slept is the most there can be.
+    // 20 ms until the view's lists were there, 7 in the driver and 10 of waits: that has a name, and what it slept is the most there can be.
     let named = of(round.named(per_ms()));
     assert!((36.5..=of(late.slept) + 0.5).contains(&named), "{named}");
     assert!(game.phases.len() == JOBS && game.views.len() == JOBS);
@@ -240,10 +240,9 @@ fn what_was_noted_outside_of_a_job_is_not_the_next_ones() {
     let game = Game::new();
     let mine = mine();
     mine.borrow_mut().note(1, 0, 9 * MS);
-    mine.borrow_mut().set(99);
     let left = |i: usize| *game.books.done[i].0.lock().unwrap();
     game.does(&mine, 4, Duration::ZERO, || mine.borrow_mut().note(2, 20 * MS, 21 * MS));
-    assert_eq!((left(4).noted.kinds[1], left(4).noted.kinds[2], left(4).noted.sets), ((0, 0), (MS, 1), (0, 0, 0)));
+    assert_eq!((left(4).noted.kinds[1], left(4).noted.kinds[2]), ((0, 0), (MS, 1)));
     assert_eq!((left(4).ran, left(4).view), (None, None), "a short one: nobody asks how much of that it worked");
     game.does(&mine, 5, Duration::ZERO, || ());
     assert_eq!((left(5).noted, left(5).view), (Noted::default(), None), "nor for whom it waited");
@@ -415,10 +414,10 @@ fn what_has_a_name_is_no_more_than_what_it_slept() {
     assert_eq!(late.named(1.0), 10, "it stood before, too, but nobody slept for it then");
     late.job.taken = 104;
     assert_eq!(late.named(1.0), 6);
-    late.job.noted.sets = (25 * MS, 20 * MS, 2);
+    late.job.noted.kinds[DRIVER] = (25 * MS, 2);
     late.job.noted.kinds[4] = (3 * MS, 2);
     assert_eq!(late.named(1.0), 34);
-    late.job.noted.sets.0 = 400 * MS;
+    late.job.noted.kinds[DRIVER].0 = 400 * MS;
     assert_eq!(late.named(1.0), 50);
 }
 
@@ -448,36 +447,22 @@ fn what_is_work_and_noted_counts_once() {
         noted.kinds[kind] = (20 * MS, 1);
         noted
     };
-    for noted in [Noted { sets: (20 * MS, 20 * MS, 1), ..Noted::default() }, noted(slow::On::Compiled as usize), noted(slow::On::Making as usize), noted(ASKED)] {
+    for noted in [DRIVER, slow::On::Compiled as usize, slow::On::Making as usize, ASKED].map(noted) {
         assert_eq!(Round { noted, ..round }.named(1000.0), 20_000, "{noted:?}");
         // The driver has threads of its own for it, and this one slept meanwhile.
         assert_eq!(Round { noted, own_ran: 1_000, ..round }.named(1000.0), 20_000, "{noted:?}");
     }
     // In these it does nothing itself.
     for kind in STANDS {
-        assert_eq!(Round { noted: noted(kind as usize), ..round }.named(1000.0), 40_000, "{}", slow::called(kind as usize));
+        assert_eq!(Round { noted: noted(kind), ..round }.named(1000.0), 40_000, "{kind}");
     }
-}
-
-/// The clock goes on in steps, and some program is always being set as it does.
-#[test]
-fn one_step_of_the_clock_is_no_slow_setting() {
-    let mut noted = Noted { sets: (2_800_000, ONE_STEP, 3), ..Noted::default() };
-    let says = |noted: &Noted| {
-        let mut line = String::new();
-        noted.say(&mut line);
-        line
-    };
-    assert_eq!((says(&noted), noted.all(1000.0)), (String::new(), 0));
-    noted.sets.1 += 1;
-    assert_eq!((says(&noted).as_str(), noted.all(1000.0)), ("; in it 3 slow settings of programs 2.8 ms (the longest 1.1)", 2_800));
 }
 
 #[test]
 fn a_line_says_it_all() {
     // A thousand ticks a millisecond.
     let mut job = Done { thread: 4711, view: Some(7), taken: 10_300, began: 22_300, done: 57_900, ran: Some(2_136), cores: [3, 14], noted: Noted::default() };
-    job.noted.sets = (31 * MS, 13_100_000, 12);
+    job.noted.kinds[DRIVER] = (31 * MS, 12);
     job.noted.kinds[slow::On::Textures as usize] = (4_100_000, 1);
     job.noted.kinds[ASKED] = (2_500_000, 2);
     job.noted.asked = Some(Asked { what: "a new texture", of: "what the engine draws into", bytes: 14 << 20, took: 2_000_000 });
@@ -488,8 +473,8 @@ fn a_line_says_it_all() {
     assert_eq!(
         say(&r),
         "the render thread's round took 58.1 ms, 4.9 of it at work: 52.3 asleep for 71 jobs, 1.2 handing their lists over, 0.0 in 0 phases of its own, 0.0 of that at work, 0.2 waiting for the main thread, 0.1 for its list, 4.3 elsewhere; \
-         it slept longest for job 1, 47.3 ms: queued at 0.2, taken at 0.3 by thread 4711, stood 12.0 ms until the lists of view 7 were there, begun at 12.3, done at 47.9, 6 % of it at work, done on a slow core; in it 12 slow settings \
-         of programs 31.0 ms (the longest 13.1), waiting for textures 4.1 ms (1), asking Windows for memory 2.5 ms (2), the longest it asked Windows for was a new texture for what the engine \
+         it slept longest for job 1, 47.3 ms: queued at 0.2, taken at 0.3 by thread 4711, stood 12.0 ms until the lists of view 7 were there, begun at 12.3, done at 47.9, 6 % of it at work, done on a slow core; in it long calls \
+         of the driver 31.0 ms (12), waiting for textures 4.1 ms (1), asking Windows for memory 2.5 ms (2), the longest it asked Windows for was a new texture for what the engine \
          draws into (14.0 MiB), 2.0 ms; all jobs were done 48.0 ms after the first was queued, 16.2 as a rule"
     );
     (r.own, r.own_ran, r.phases, r.longest, r.end) = (4_300, 1_700, 7, [(3_200, 64), (900, 62), (0, 0)], 2_100);
@@ -560,35 +545,19 @@ pub(crate) fn noted_in(f: impl FnOnce()) -> String {
     line
 }
 
-/// (By the clock: over many steps it is as fast as the one everybody has.)
-#[test]
-fn windows_clock_is_where_it_is_looked_for() {
-    assert!(is_shared());
-    // (Each look at the one clock lies between two at the other, however long a busy PC lets that take.)
-    let look = |at: &dyn Fn() -> f64| [steps() as f64 / 1e4, at(), steps() as f64 / 1e4];
-    let began = Instant::now();
-    let usual = || began.elapsed().as_secs_f64() * 1000.0;
-    let first = look(&usual);
-    sleep(ms(300));
-    let last = look(&usual);
-    let (least, took, most) = (last[0] - first[2], last[1] - first[1], last[2] - first[0]);
-    assert!(least - 20.0 <= took && took <= most + 20.0 && least > 200.0, "{least} {took} {most}");
-}
-
 #[test]
 fn what_the_renderer_waits_for_comes_here() {
     let line = noted_in(|| {
         let began = Instant::now();
         sleep(ms(2));
         slow::spent(slow::On::Textures, began);
-        sets(|| sleep(ms(2)));
+        its_jobs(|| sleep(ms(4)));
     });
-    assert!(line.starts_with("; in it 1 slow settings of programs ") && line.contains(", waiting for textures ") && line.ends_with(" ms (1)"), "{line}");
+    assert!(line.starts_with("; in it waiting for jobs of its own ") && line.contains(" ms (1), waiting for textures ") && line.ends_with(" ms (1)"), "{line}");
 }
 
-/// What a frame costs: 90 jobs on eight threads, with nothing in them. (17 frames written down in the game set 1,787 to 5,051 programs, 4,156 in the middle one, and
-/// 907 to 1,046 in the list with the most. Three phases of the render thread's own take time, 62 and 64 on both sides of the frame's end, in each of 68 long frames of
-/// a game.) (The numbers are for whoever reads them; the limits are for a busy PC and a build nobody made fast.)
+/// What a frame costs: 90 jobs on eight threads, with nothing in them. (Three phases of the render thread's own take time, 62 and 64 on both sides of the frame's
+/// end, in each of 68 long frames of a game.) (The numbers are for whoever reads them; the limits are for a busy PC and a build nobody made fast.)
 #[test]
 fn a_round_costs_next_to_nothing() {
     const ROUNDS: u32 = 100;
@@ -606,7 +575,7 @@ fn a_round_costs_next_to_nothing() {
     let job = each("a job taken and recorded", 20_000, &mut || game.does(&mine, 1, Duration::ZERO, || ()));
     let asks = each("how long a thread was at work", 20_000, &mut || _ = std::hint::black_box(cycles()));
     HERE.set(Some(new_books()));
-    let set = each("a program set", 1_000_000, &mut || sets(|| ()));
+    let own_jobs = each("jobs of its own waited for", 200_000, &mut || its_jobs(|| ()));
     ends_here();
     mine.borrow_mut().begins();
     let note = each("a wait noted", 1_000_000, &mut || mine.borrow_mut().note(1, 0, MS));
@@ -623,8 +592,8 @@ fn a_round_costs_next_to_nothing() {
     });
     assert_eq!(way.borrow().round.phases, 1, "the next one has begun in the phase the last one ended in");
     let (jobs, long) = (MANY as f64, 20.0);
-    println!("all threads of a frame together, with 20 long jobs, 4,200 programs set and 200 waits noted: {:.1} us", (round + job * jobs + asks * (8.0 + long) + set * 4200.0 + note * 200.0) / 1000.0);
-    println!("those that follow each other, the render thread and a long job that sets 1,050: {:.1} us", (round + job + asks + set * 1050.0) / 1000.0);
+    println!("all threads of a frame together, with 20 long jobs and 200 waits noted: {:.1} us", (round + job * jobs + asks * (8.0 + long) + note * 200.0) / 1000.0);
+    println!("those that follow each other, the render thread and a long job: {:.1} us", (round + job + asks) / 1000.0);
 
     // The same with the threads beside each other: how much longer a round takes by the clock.
     let beside = |on: bool| {
@@ -675,7 +644,7 @@ fn a_round_costs_next_to_nothing() {
     let mut both = [f64::MAX; 2];
     (0..24).for_each(|k| both[k % 2] = both[k % 2].min(beside(k % 2 == 1)));
     println!("a round of 90 short jobs on eight threads: {:.1} us without, {:.1} with it", both[0], both[1]);
-    assert!(job < 100_000.0 && set < 10_000.0 && note < 10_000.0 && round < 5_000_000.0);
+    assert!(job < 100_000.0 && own_jobs < 10_000.0 && note < 10_000.0 && round < 5_000_000.0);
 }
 
 #[test]
@@ -694,8 +663,8 @@ fn the_longest_thing_asked_of_windows_is_kept() {
 fn each_wait_has_its_own_name() {
     begins_here(0, 1, 0, 0);
     ends_frame(|| ());
-    main(|| sleep(ms(3)));
-    list(|| sleep(ms(1)));
+    waits(false, || sleep(ms(3)));
+    waits(true, || sleep(ms(1)));
     let round = WAY.with(|way| way.borrow().round);
     assert!(of(round.main) >= 2.9 && of(round.listed) >= 0.9, "{round:?}");
     ends_here();

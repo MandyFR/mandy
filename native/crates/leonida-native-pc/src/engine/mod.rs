@@ -27,11 +27,14 @@ mod fast_sim;
 pub mod first_person;
 pub mod full_reflections;
 mod hair_shadow;
+mod held_pages;
 pub(crate) mod hour;
+mod instance_blocks;
 mod instance_list;
 mod job_share;
 pub(crate) mod jobs;
 pub(crate) mod list_room;
+pub(crate) mod longest;
 pub mod map_cursor;
 pub(crate) mod path_tracing;
 #[cfg(test)]
@@ -140,14 +143,16 @@ pub(crate) fn thread_block() -> usize {
     }
 }
 
-/// What comes last: two calls in code that a repair compares as a whole ([`waits::finish`]); and behind those what compares all the code it does the work of, as
-/// what others put in there counts ([`ray_gather`]).
+/// What comes last: [`ray_gather`], because it compares all the code it does the work of, and what others put in there counts; and the calls of [`waits`], one of which
+/// stands in a function that another change compares.
 ///
 /// # Safety
 /// As [`install`], with all other changes in place.
 pub unsafe fn finish(base: usize) {
     // SAFETY: by contract.
-    unsafe { waits::finish(base) };
+    if let Err(why) = unsafe { waits::install_calls(base) } {
+        tracing::warn!("{why}; the two threads' waits for each other are not looked at");
+    }
     if crate::title::BUILD == image::BUILD && crate::render::finds_with_rays() {
         ray_gather::install(base);
     }
@@ -217,6 +222,11 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
     unsafe { sooner::install(base) };
     // SAFETY: by contract. (Behind `fast_sim`, which does all of one of these functions if it is asked for.)
     unsafe { shorter::install(base)? };
+    // SAFETY: by contract.
+    unsafe {
+        instance_blocks::install(base);
+        held_pages::install(base);
+    }
     // (These two only if they are asked for: `LEONIDA_NATIVE_WEATHER_FIX=1`, `LEONIDA_NATIVE_RAIN_FIX=1` or the setting. Else the usual engine's are there.)
     if own_weather() {
         weather::install(base);

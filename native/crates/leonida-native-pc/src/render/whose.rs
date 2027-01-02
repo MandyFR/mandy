@@ -145,7 +145,7 @@ impl Books {
 pub(super) static BOOKS: Books = Books::new();
 
 /// Nanoseconds since the first question.
-pub(super) fn clock(at: Instant) -> u64 {
+pub(crate) fn clock(at: Instant) -> u64 {
     static FIRST: OnceLock<Instant> = OnceLock::new();
     at.saturating_duration_since(*FIRST.get_or_init(|| at)).as_nanos() as u64
 }

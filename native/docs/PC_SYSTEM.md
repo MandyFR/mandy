@@ -112,6 +112,8 @@ instruction each that reads a number of ours. It has not been measured in the ga
 | `early_lists` | where the next job of a frame is not done yet, eight lists that are go to the card without waiting for 32 (`LEONIDA_NATIVE_EARLY_LISTS=0`: 32, as the engine has it) |
 | `shorter` | loops of the engine's jobs in fewer steps, in the bytes they stand in, with the same results: the best of many weights (`LEONIDA_NATIVE_JOB_WEIGHTS`), short lists and the boxes of children (`LEONIDA_NATIVE_JOB_LISTS`), what is seen and what is loaded (`LEONIDA_NATIVE_JOB_SEEN`); each with `=0` as the engine has it, and so without AVX2 |
 | `ray_rows` | what a structure of instances is built from is written a row at once, not word by word (`LEONIDA_NATIVE_RAY_ROWS=0`: the engine's own loop) |
+| `instance_blocks` | a thread takes sixteen places at once in the frame's table of instances, not one by one from a count all threads share (`LEONIDA_NATIVE_INSTANCE_BLOCKS=0`: one by one) |
+| `held_pages` | at the end of a list the pages it has are looked for sixteen at a time in the 2,248 places of its context (`LEONIDA_NATIVE_HELD_PAGES=0`, or no AVX2: one by one) |
 | `ranges`, `tables` | two races between recording threads that a PC's speed brings out |
 | `textures` | streaming of textures names files and levels instead of memory |
 | `small` | the upscaler there is only on the console; a limit on how far the camera turns in a frame; how far reflected light reaches at the finest quality; the limit on how far apart the light's probes are, which the engine overwrote (after "ultra" every other quality was dark, dotted and slow); probes twice as far apart at "ultra" in pictures so large that a ray's 16 bits cannot name them all (above 2560x1440 the lower part had no light but that of lamps); the dark edges when aiming |
@@ -293,6 +295,19 @@ roads were blurry. When it is gone they come back. `LEONIDA_NATIVE_STREAM_BESIDE
 
 A card of 10 GiB and more has none of it. `LEONIDA_NATIVE_STREAM_PRESS=0`: the budgets are only
 said.
+
+## Memory stays
+
+`system/stays.rs`. A page that comes from Windows is put in place and cleared when somebody touches it first, and one that goes back is taken from every core that
+knows it. Two stores gave memory back that they wanted again soon:
+
+- The pool of what is streamed kept 256 MiB of what came back. On a PC with more than 20 GiB it keeps 1,536 (`LEONIDA_NATIVE_POOL_KEPT=<MiB>`, 4,096 at the most),
+  and 256 again while little memory is free (an eighth of it, between 2 and 6 GiB). The log's line of the pool has how much was new from Windows and how much went back to it.
+- Our own allocator gives back what was free for 200 ms, but has no thread for it: a thread does it for all of them after some ten thousand blocks it asked for
+  itself. In a test with 256 MiB to give back that one call is the long one (`nobody_who_asks_for_memory_gives_back_what_others_had` prints both). Now a thread of
+  ours does it, every 30 seconds, every 5 on a PC with 20 GiB or less, every second while little is free (`LEONIDA_NATIVE_OWN_MEMORY_BACK=0`: as it was).
+
+`memory: <n> pages were put in place since the last line` says with the other lines how much there is of it. What both gain in play is not measured yet.
 
 ## Memory goes back
 

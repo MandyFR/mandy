@@ -219,6 +219,13 @@ fn twins_when_written() -> bool {
     *ON.get_or_init(|| super::stays_on("LEONIDA_NATIVE_TWINS_WHEN_WRITTEN"))
 }
 
+/// How twins get their memory: as it is. Whatever is in one is copied there from the depth texture, or written all over, before anybody reads it
+/// (`layouts.rs`), and who records waits while it is made. (Origin: NOTICE.md.) `LEONIDA_NATIVE_TWINS_NOT_ZEROED=0`: with noughts all over, as all others.
+fn twins_memory() -> D3D12_HEAP_FLAGS {
+    static HOW: OnceLock<D3D12_HEAP_FLAGS> = OnceLock::new();
+    *HOW.get_or_init(|| if super::stays_on("LEONIDA_NATIVE_TWINS_NOT_ZEROED") { D3D12_HEAP_FLAG_CREATE_NOT_ZEROED } else { D3D12_HEAP_FLAG_NONE })
+}
+
 /// The plain numbers shaders write in place of plane `plane` of a depth texture made in the typeless `format`.
 fn twin_format(format: u32, plane: u32) -> u32 {
     match (format, plane) {
@@ -239,13 +246,18 @@ impl Tex {
     #[inline]
     pub(super) fn touch(&self) {
         if self.used.again() {
-            stale::count(&self.memory(), false);
+            self.counts_again();
         }
     }
 
     /// A volume that one of the engine's objects has alone, with one level: whoever fills it fills all of it ([`super::again`]).
     pub(super) fn one_volume(&self) -> bool {
         self.title.volume() && self.title.mips == 1 && !self.shared.load(Relaxed)
+    }
+
+    /// It counts as much as it should when the card has not enough for everybody.
+    fn counts_again(&self) {
+        if stale::goes_last(self.bytes, self.flags) { stale::count_most(&self.memory()) } else { stale::count(&self.memory(), false) }
     }
 
     /// All that has memory of its own.
@@ -576,6 +588,8 @@ pub(crate) struct Textures {
     left: OnceLock<Box<dyn Fn(u64, u64) + Send + Sync>>,
     /// Those that were made before anybody wanted them.
     pub(super) ahead: super::targets_ahead::Ahead,
+    /// Small ones of kinds that come again.
+    pub(super) spares: super::target_spares::Spares,
 }
 
 #[derive(Default)]
@@ -645,6 +659,7 @@ impl Textures {
             sharing: OnceLock::new(),
             left: OnceLock::new(),
             ahead: Default::default(),
+            spares: Default::default(),
         })
     }
 
@@ -735,8 +750,8 @@ impl Textures {
         self.cards.one_queue && flags & (TARGET | DEPTH) != 0
     }
 
-    /// Memory of the card's for a texture, and the texture in it, at home.
-    fn create(&self, title: &Shape, format: u32, flags: u32, casts: &[u32]) -> windows::core::Result<Option<ID3D12Resource>> {
+    /// Memory of the card's for a texture, and the texture in it, at home. `memory`: whether Windows is to write noughts all over it first.
+    fn create(&self, title: &Shape, format: u32, flags: u32, casts: &[u32], memory: D3D12_HEAP_FLAGS) -> windows::core::Result<Option<ID3D12Resource>> {
         let list: Vec<DXGI_FORMAT> = casts.iter().map(|&f| DXGI_FORMAT(f as i32)).collect();
         let at_home = if self.near(flags) { D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COMMON } else { D3D12_BARRIER_LAYOUT_COMMON };
         #[cfg(test)]
@@ -747,7 +762,7 @@ impl Textures {
         unsafe {
             self.cards.device.CreateCommittedResource3(
                 &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
-                D3D12_HEAP_FLAG_NONE,
+                memory,
                 &Self::describe(title, format, flags),
                 at_home,
                 None,
@@ -769,7 +784,7 @@ impl Textures {
     fn make_twins(&self, t: &Tex) -> Result<Arc<Twins>, String> {
         let mut of = [None, None];
         for (plane, twin) in of.iter_mut().enumerate().take(t.planes as usize) {
-            let made = self.create(&t.title, family(twin_format(t.format, plane as u32)), UNORDERED, &[]);
+            let made = self.create(&t.title, family(twin_format(t.format, plane as u32)), UNORDERED, &[], twins_memory());
             *twin = Some(made.map_err(|e| format!("{:?}, the one shaders write: {e}", t.title))?.ok_or("nothing came back")?);
         }
         if super::crash::watched() {
@@ -799,6 +814,9 @@ impl Textures {
         match self.make_twins(t) {
             Ok(twins) => {
                 *t.twins.there.write().unwrap_or_else(|e| e.into_inner()) = Some(twins);
+                if stale::goes_last(t.bytes, t.flags) {
+                    stale::count_most(&t.memory());
+                }
                 if let Some(tell) = self.twins_changed.get() {
                     tell(object);
                 }
@@ -1066,12 +1084,12 @@ impl Textures {
     pub(crate) fn make(&self, title: Shape) -> Result<Tex, String> {
         let (format, mut casts, flags) = self.plan(&title);
         let mut used = format;
-        let mut made = self.create(&title, format, flags, &casts);
+        let mut made = self.create(&title, format, flags, &casts, D3D12_HEAP_FLAG_NONE);
         if !matches!(made, Ok(Some(_))) && !casts.is_empty() {
             // Typeless shows as all of its family; only what other families read is lost.
             casts.clear();
             used = family(format);
-            made = self.create(&title, used, flags, &[]);
+            made = self.create(&title, used, flags, &[], D3D12_HEAP_FLAG_NONE);
         }
         let resource = match made {
             Ok(Some(r)) => r,
@@ -1100,6 +1118,10 @@ impl Textures {
         if twinned && !twins_when_written() {
             let twins = self.make_twins(&tex)?;
             *tex.twins.there.write().unwrap_or_else(|e| e.into_inner()) = Some(twins);
+        }
+        // (Before anything is in it; as Windows ranks it by itself otherwise.)
+        if stale::goes_last(tex.bytes, tex.flags) {
+            stale::count_most(&tex.memory());
         }
         Ok(tex)
     }
@@ -1154,8 +1176,9 @@ impl Textures {
             }
             return Some(t);
         }
-        match self.ahead.take(&shape).map_or_else(|| self.make(shape), Ok) {
+        match self.ahead.take(&shape).or_else(|| self.spares.take(&shape)).map_or_else(|| self.make(shape), Ok) {
             Ok(mut t) => {
+                self.spares.ask(&shape, t.bytes);
                 (t.laid, t.in_place) = (words[11], self.in_place(&t, object, words));
                 let t = Arc::new(t);
                 #[cfg(test)]
@@ -1555,7 +1578,7 @@ impl Textures {
         );
         format!(
             "textures: {there} there with {} MiB; {} made ({} at a used address, {} released, {} failed, {} in place of a file's), {} MiB asked for in all; {twins}; {} the title's processor \
-             reads, for which {} copies carried {} MiB ({} put off by a frame){}",
+             reads, for which {} copies carried {} MiB ({} put off by a frame){}{}",
             bytes >> 20,
             c.made.load(Relaxed),
             c.again.load(Relaxed),
@@ -1567,7 +1590,8 @@ impl Textures {
             c.rows.load(Relaxed),
             c.row_bytes.load(Relaxed) >> 20,
             c.rows_later.load(Relaxed),
-            self.old_ones()
+            self.old_ones(),
+            self.spares.line()
         )
     }
 }

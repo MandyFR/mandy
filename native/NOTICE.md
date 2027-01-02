@@ -2117,6 +2117,16 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
   `engine/hand_over.rs` (`6c821b9a`), which comes from MochaMishu's LarpSandwich Native (GPL-3.0-or-later). The code put into the engine's is theirs; what it is compared with before, the switches and the
   tests on the player's own program are after ours.
 
+`crates/leonida-native-pc/src/engine/instance_blocks.rs` and `engine/held_pages.rs`
+
+- After Xiaohu 4.2.1 (`ff46437`, GPL-3.0-or-later), its `engine/instance_batch.rs` and the sweep of its `engine/cpu_hotspots.rs`: that a thread takes places by the block, when it
+  may not, and that empty places are passed over many at a time. Written anew, with tests on the player's own program.
+
+`crates/leonida-native-pc/src/system/stays.rs`
+
+- After recompdev/tequila (`11402730`, GPL-3.0-or-later), its `large_pages.rs`: that our own allocator gives memory back later on a PC with more than 20 GiB. The thread that does it, and
+  the pool, are ours.
+
 `crates/leonida-native-pc/src/render/before_input.rs`, its tests in `render/pace.rs`, and `limited_elsewhere` and `held_already` in `render/reflex.rs`
 
 - From recompdev/tequila (`59c9a124`, by thefrizzynero, GPL-3.0-or-later): how ticks are moved by what pictures wait for their turn, and the simulated engine of the tests. It
@@ -2149,6 +2159,20 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
   `crates/enginehook-adapter/src/dstorage/tern.rs`), all GPL-3.0-or-later. Ours: the key by the game's archives and the mods' files, one switch for all of it, and how it goes through this
   program's own copies of textures.
 
+`crates/leonida-native-pc`: memory of a card that is full, and frames that stand still (`render/hair_pieces.rs`; `render/target_spares.rs`; `render/ahead.rs` `fades`; `render/dlss.rs` `asks_context`;
+`render/files_card.rs` `NewTextures::relieve`; `render/finished.rs` `missed`; `render/space.rs` `copy_from_card`; `render/textures.rs` `twins_memory`; `render/list_bias.rs`; `render/ray_notes.rs`; `render/card.rs` `goes_first`)
+
+- After Tequila (github.com/recompdev/tequila, GPL-3.0-or-later). By aa-stdioh: the hair's memory in pieces, with the engine's places for it (request 157), and no memory for the notes of the console's builder of ray structures (`c7548a7a`). By recompdev: textures that lie ready (`a9528118`), the forms things fade with at the
+  start (`6c6d5a74`), one pipeline for all depth biases of a shadow (`278f5bc4`, after EngineHook's `pipeline/make/depth_bias` and `console/list/depth_bias`), questions that do not wait for the picture that is recorded (`732d7337`), and the end to what a frame's budget holds back (`a1ff7433`), whose
+  larger share for a while is albiiced's (request 124). By albiiced: reads of the card's memory that stream (requests 124 and 169), and depth's second textures without noughts (request 167). By freshdyn0: lost pipelines by
+  their names (request 159). The tests and what fits them to this engine are ours.
+- After [larpcity/larp](https://git.larpcity.xyz/larpcity/larp) (`f8f5a1e11`, by gamingwithhomie, GPL-3.0-or-later): that the files' textures leave a full card before the
+  upscaler's own memory, which is the idea and the measurement of the Beer fork's author, and from which size of card on.
+- After Coroq (`presentation/upscale/ngx_memory.rs`, GPL-3.0-or-later), copyright (C) 2026 the Coroq contributors: that NVIDIA's library lets another make the memory DLSS works in, by which names, and that it
+  is worth the rank of what is drawn into (`render/dlss_memory.rs`). Written here, with our own books and tests.
+- After Darner (`52dcea8b2`, `439db16b4`, `1fd99e040`, `f93d0f240`, by trustno1-coder, GPL-3.0-or-later): room for what Windows moved out (`render/strayed.rs` `Room`, with its steps and times),
+  what its players' logs say of moving textures back (`render/files_card.rs` `fetch_back`), and the trial of what counts most (`render/stale.rs` `Keeps`). Switches that take turns are ours.
+
 `crates/leonida-native-pc/src/render/folded.rs`, `pack/crates/leonida-native-shader/src/emit/folded_groups.rs`
 
 - From [EngineHook](https://git.gtahub.st/SavageCore/EngineHook) 3.5.1 (GPL-3.0-or-later), by the EngineHook authors, two facts: the engine asks for 1 x 140,559 x 1 groups at the end of
@@ -2173,9 +2197,30 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
   the wheel then goes on as on ground that does not move. Theirs changes the title's code at that one caller; that the title's own question answers it for all who ask, and for a
   thread that has the lock already, is ours.
 
+`crates/leonida-native-pc/src/render/ab.rs`, `ab_tests.rs`
+
+- From recompdev's Tequila (`719cd815`, GPL-3.0-or-later), its `render/ab.rs`, which adapts EngineHook's `crates/enginehook-telemetry/src/ab.rs` (`dfd0ad8`, GPL-3.0-or-later): the
+  blocks, their order, the interval and the macro. The measurements on recorded flights in the document are theirs. That it rests while a menu is there, which switches take
+  turns, and the test in which each answers by chance are ours.
+
 - From recompdev's Tequila (`eb283cfa`, GPL-3.0-or-later), its `engine/job_room.rs`, which adapts Darner (`284e2daf`, trustno1-coder, GPL-3.0-or-later): the engine's pool of jobs
   was seen full at 448 places while much was loaded, and both it and the pool of what is waited for can have four times as many. Ours: the two are lines of the list of pools in
   `crowd_room.rs` (both engines), with their part of the heap and of the log's line.
 - From [EngineHook](https://git.gtahub.st/SavageCore/EngineHook) 3.5.1 (`d6218c2`, GPL-3.0-or-later), by the EngineHook authors, its `fix_part_list`, `fix_reset_order` and `fix_node_lock`: what
   goes wrong in the three places, and the bytes that put it right. Ours, `half_done.rs` and `node_step.rs` (both engines): that all places of one are changed or none, and the tests, two of
   which run the title's own function from the player's copy both ways.
+
+- From recompdev's Tequila (`86bb1923`, BadmanMassive, GPL-3.0-or-later), after dekrom and lysergia25 of larpcity/larp: on NVIDIA's cards under Wine the ray structures of what moves keep
+  their full size, in what the engine is told and in the copy. The count of crashes in `rays.rs` is dekrom's (RTX 4070, 620.85.02). Ours: the full size is written by the list
+  itself.
+- From recompdev's Tequila (`13c014dc`, GPL-3.0-or-later), its `render/rays/bvh_mem_eh.rs`, which adapts EngineHook (`dfd0ad8`, `create/bvh-memory`, GPL-3.0-or-later): memory for the
+  engine's own ray structures is taken among all others in place of a piece of the engine's stretch (`instead_of_piece` in `rays.rs`). Not its loop over the instances.
+
+- From recompdev's Tequila (`8b53a4ae`, MagdalenaBaie, GPL-3.0-or-later): that Windows gives a card of 8 GB less as soon as another window is in front (7.1 to 7.25 GiB and then some 6.3),
+  with memory free and nothing moved out, and that the limit from before can count on meanwhile. Ours (`Front` in `limit.rs`): it is the limit that was seen in front, not a
+  number of MiB, and what was moved out once counts until the game is in front again.
+
+`pack/crates/leonida-native-shader/src/emit/bitcode/opt/sides.rs` (what two sides of a branch do alike is done once)
+
+- After [EngineHook](https://git.gtahub.st/system/EngineHook-archive) 3.2 (`9c2af4a`, `dfd0ad8`, GPL-3.0-or-later), by the EngineHook authors: the idea and its limits, from
+  `improve/arms.rs` and `improve/twins.rs` of its decompiler. That one works on a tree of statements and ours on blocks and joins: no code is taken.

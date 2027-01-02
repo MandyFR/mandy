@@ -1,4 +1,4 @@
-//! What an NVIDIA card's PC makes anew for the level of a texture behind a branch, by whole packs of made-up programs. (One test: the card is one for the
+//! What an NVIDIA card's PC makes otherwise for the level of a texture behind a branch, by whole packs of made-up programs. (One test: the card is one for the
 //! whole process.)
 #[path = "../../leonida-native-shader/tests/page_boundaries/page_boundary_input.rs"]
 #[allow(dead_code)]
@@ -69,11 +69,11 @@ fn with_signatures(whole: &[u8], more: &[(&[u8; 4], Vec<u8>)]) -> Vec<u8> {
 }
 
 #[test]
-fn an_nvidia_card_alone_makes_anew_what_asks_a_quad_for_a_level() {
+fn an_nvidia_card_alone_makes_otherwise_what_asks_a_quad_for_a_level() {
     if std::env::vars().any(|(name, _)| name.starts_with("LEONIDA_NATIVE_SHADER_") || name == "LEONIDA_NATIVE_LAYER_GRADIENTS") {
         return;
     }
-    // (The second is made anew for nothing: it comes out as it was.)
+    // (The second comes out as on every card.)
     let programs = [(0x11, reads(ASKS, true)), (0x12, reads(ASKS, false)), (0x13, reads(SAYS, true)), (0x14, reads(SAYS, false))];
     let nvidia = Card { nvidia: true, amd: false, rdna2: false, rdna3: false, intel: false, lanes: 32, rays: true, barycentrics: true };
     let amd = Card { nvidia: false, amd: true, lanes: 64, ..nvidia };
@@ -90,11 +90,10 @@ fn an_nvidia_card_alone_makes_anew_what_asks_a_quad_for_a_level() {
         };
         let (old, _) = of("old", None);
         // Each program has two forms, without the quad mask and with it.
-        // (Of an AMD card's nothing is taken from a pack of before number 7, `anew_on`.)
-        for (name, number) in [("behind-5", 5), ("behind-6", 6)] {
-            assert_eq!(of(name, Some((old.as_path(), number))).1, if card.nvidia { 4 } else if card.amd { 0 } else { 8 }, "{card}: behind a pack of number {number}");
+        // (Number 8 changed every program on every card.)
+        for (name, number, kept) in [("behind-5", 5, 0), ("behind-7", 7, 0), ("behind-8", 8, 8)] {
+            assert_eq!(of(name, Some((old.as_path(), number))).1, kept, "{card}: behind a pack of number {number}");
         }
-        assert_eq!(of("behind-7", Some((old.as_path(), 7))).1, 8, "{card}: behind one of this number");
         set_card(card);
         assert_eq!(layer_gradients(), card.nvidia, "{card}");
         let by_gradients = |n: usize| {

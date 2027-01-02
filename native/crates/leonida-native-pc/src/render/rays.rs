@@ -445,6 +445,10 @@ struct Taken {
     file: Option<OfFile>,
     /// It lies in the stretch the engine deals out by itself.
     dealt: bool,
+    /// It lies among all others in place of a piece of the stretch that begins there ([`Rays::instead_of_piece`]), and goes with that at the latest.
+    instead: Option<u64>,
+    /// The card is asked how small it could be, which takes so many bytes as it is ([`gauge`]). 0: it is not.
+    gauged: u64,
     built: Option<Built>,
     /// What is kept beside it, in the pool: where, and how much.
     beside: Option<(u64, u64)>,
@@ -595,6 +599,8 @@ pub(crate) struct Counts {
     /// Calls that asked for structures of geometry and of instances at once.
     pub(super) both_kinds: AtomicU64,
     pub(super) made_small: AtomicU64,
+    /// Those of them that were copied whole ([`Rays::stays_whole`]).
+    pub(super) whole: AtomicU64,
     pub(super) unpacked: AtomicU64,
     /// Those an update found as they were unpacked before ([`Stands`]).
     pub(super) stood: AtomicU64,
@@ -684,6 +690,9 @@ pub(crate) struct Rays {
     fading: Mutex<Vec<Fading>>,
     /// The stretch the engine deals out by itself.
     dealt: Mutex<Vec<(u64, u64)>>,
+    /// See [`Self::instead_of_piece`].
+    among: bool,
+    pub(super) gauge: Option<gauge::Gauge>,
     pub(super) signature: ID3D12RootSignature,
     programs: Vec<ID3D12PipelineState>,
     /// A structure with no instances, for programs whose own is not there.
@@ -706,6 +715,8 @@ pub(crate) struct Rays {
     on: bool,
     /// Flags a structure is not brought up to date with, though it was built with them.
     not_again: u32,
+    /// See [`Self::stays_whole`].
+    pub(super) whole: AtomicBool,
     /// One of AMD's cards: see [`Self::may_be_updated`] and [`Self::at_once`].
     radeon: Option<Radeon>,
     /// See [`Self::waits`] and [`Self::unnamed`].
@@ -731,8 +742,7 @@ fn names_builds() -> bool {
     if let Some(named) = TEST_NAMED.get() {
         return named;
     }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| super::stays_on("LEONIDA_NATIVE_RAY_BUILDS_NAMED"))
+    super::ab::ab_on!("LEONIDA_NATIVE_RAY_BUILDS_NAMED")
 }
 
 #[cfg(test)]
@@ -1014,6 +1024,7 @@ impl Rays {
             on: tier >= D3D12_RAYTRACING_TIER_1_1.0 && super::light::rays(),
             builds,
             not_again: if of_nvidia(device) { ALLOW_COMPACTION } else { 0 },
+            whole: AtomicBool::new(keeps_whole(of_nvidia(device), crate::panels::on_wine(), super::stays_on("LEONIDA_NATIVE_RAYS_WHOLE"))),
             radeon,
             waits: AtomicBool::new(asked("LEONIDA_NATIVE_RENDER_RAYS_WAIT", radeon.is_some() || super::card::intels())),
             unnamed: asked("LEONIDA_NATIVE_RENDER_RAYS_UNNAMED", radeon == Some(Radeon::Rdna2)),
@@ -1025,6 +1036,8 @@ impl Rays {
             answers: Mutex::default(),
             fading: Mutex::default(),
             dealt: Mutex::default(),
+            among: super::stays_on("LEONIDA_NATIVE_RAYS_AMONG"),
+            gauge: gauge::is_for(of_nvidia(device), crate::panels::on_wine(), std::env::var("LEONIDA_NATIVE_RAYS_GAUGE").is_ok_and(|v| v.trim() == "1")).then(|| gauge::Gauge::new(device).ok()).flatten(),
             signature,
             programs,
             frame: AtomicU64::new(0),
@@ -1071,6 +1084,14 @@ impl Rays {
     /// beside them either. (an earlier port's, too.)
     pub(super) fn at_once(&self) -> Option<usize> {
         (self.radeon == Some(Radeon::Rdna2)).then_some(4)
+    }
+
+    /// Whether a structure built with `flags` keeps its full size where the engine wants a smaller copy. The engine has that made of what moves, and
+    /// brings the copy up to date where it lies. NVIDIA's driver for Linux can lose the card over such updates: a player counted 8 crashes in 8 games,
+    /// and none in 5 with whole copies. The size the engine is told and the kind of copy go by this, both. (origin: NOTICE.md)
+    pub(super) fn stays_whole(&self, flags: u32) -> bool {
+        const BOTH: u32 = ALLOW_UPDATE | ALLOW_COMPACTION;
+        flags & BOTH == BOTH && self.whole.load(Relaxed)
     }
 
     /// The flags a structure built with `flags` is brought up to date with.
@@ -1174,8 +1195,14 @@ impl Rays {
     /// It and its geometries are alive for the call.
     pub(crate) unsafe fn sizes_of(&self, description: usize) -> [u64; 3] {
         // SAFETY: the caller's.
+        unsafe { self.sizes_for(get(description)) }
+    }
+
+    /// # Safety
+    /// As [`Self::sizes_of`].
+    unsafe fn sizes_for(&self, of: Inputs) -> [u64; 3] {
+        // SAFETY: the caller's.
         unsafe {
-            let of = get::<Inputs>(description);
             if !self.on && of.kind != TOP {
                 return [0; 3];
             }
@@ -1213,6 +1240,39 @@ impl Rays {
         self.take_for(bytes, None)
     }
 
+    /// Memory for the structure of a file, by the engine's description of it.
+    ///
+    /// # Safety
+    /// As [`Self::sizes_of`].
+    pub(super) unsafe fn take_of_file(&self, description: usize, file: OfFile) -> Option<u64> {
+        // SAFETY: the caller's.
+        let (of, bytes) = unsafe { (get::<Inputs>(description), self.sizes_of(description)[0]) };
+        let gauged = bytes != 0 && of.flags & ALLOW_UPDATE == 0 && self.gauge.as_ref().is_some_and(|g| g.wants());
+        if !gauged {
+            return self.take_for(bytes, Some(file));
+        }
+        // (Nobody promises that one which could be made smaller takes no more to begin with.)
+        // SAFETY: as above.
+        let room = unsafe { self.sizes_for(Inputs { flags: of.flags | ALLOW_COMPACTION, ..of }) }[0].max(bytes);
+        let at = self.take_for(room, Some(file))?;
+        if let Some(t) = self.taken().get_mut(&(at - self.structures.va)) {
+            t.gauged = bytes;
+        }
+        Some(at)
+    }
+
+    /// The flags the structure of a file is built with at `address`, which the engine wants built with `flags`.
+    pub(super) fn flags_of_file(&self, address: u64, flags: u32) -> u32 {
+        let gauged = self.taken().get(&address.wrapping_sub(self.structures.va)).is_some_and(|t| t.gauged != 0);
+        if gauged { flags | ALLOW_COMPACTION } else { flags }
+    }
+
+    /// Where the card's answer goes of how small the one at `address` could be, if it is asked about: once.
+    pub(super) fn gauged(&self, address: u64) -> Option<u64> {
+        let full = std::mem::take(&mut self.taken().get_mut(&address.wrapping_sub(self.structures.va))?.gauged);
+        if full == 0 { None } else { self.gauge.as_ref()?.place(full) }
+    }
+
     /// The same for one of a file's.
     pub(super) fn take_for(&self, bytes: u64, file: Option<OfFile>) -> Option<u64> {
         match self.structures.take(bytes) {
@@ -1234,6 +1294,24 @@ impl Rays {
     pub(crate) fn take_stretch(&self, bytes: u64) -> Option<u64> {
         let at = self.structures.take_bare(bytes)?;
         self.dealt.lock().unwrap_or_else(|e| e.into_inner()).push((at, bytes));
+        Some(self.structures.va + at)
+    }
+
+    /// Memory among all other structures in place of a piece of the engine's stretch: its address. While a place loads the engine has some 100 MiB of pieces
+    /// there, soon after 20 to 70. Those are left all over the blocks that were full once, each of which keeps its memory, and nobody else may lie between
+    /// them. Among all others they fill gaps, and others fill theirs. It is given back as any other, and with the stretch at the latest. The engine's own
+    /// books of the stretch say then that all of it is free; how much it plans with is a sum over its structures, not what they say. `None`: the engine is to
+    /// deal out a piece as ever. (origin: NOTICE.md)
+    pub(crate) fn instead_of_piece(&self, bytes: u64) -> Option<u64> {
+        // (The engine has nothing for nothing.)
+        if !self.among || bytes == 0 {
+            return None;
+        }
+        let stretch = self.dealt.lock().unwrap_or_else(|e| e.into_inner()).last()?.0;
+        let at = self.structures.take(bytes).ok()?;
+        self.counts.taken.fetch_add(1, Relaxed);
+        self.notes("taken for a piece", at, bytes);
+        self.taken().insert(at, Taken { len: bytes, instead: Some(stretch), ..Default::default() });
         Some(self.structures.va + at)
     }
 
@@ -1287,7 +1365,7 @@ impl Rays {
         let mut stretches = self.dealt.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(i) = stretches.iter().position(|s| s.0 == at) {
             let (at, bytes) = stretches.swap_remove(i);
-            let left: Vec<_> = self.taken().extract_if(|a, _| (at..at + bytes).contains(a)).collect();
+            let left: Vec<_> = self.taken().extract_if(|a, t| (at..at + bytes).contains(a) || t.instead == Some(at)).collect();
             left.iter().for_each(|(at, t)| self.leaves(*at, t, now));
             self.structures.leave_bare(at, bytes, now);
             return true;
@@ -1677,22 +1755,24 @@ impl Rays {
     pub(crate) fn line(&self) -> String {
         let c = &self.counts;
         let n = |v: &AtomicU64| v.load(Relaxed);
-        let (mut alive, mut pieces, mut built) = (0u64, 0u64, 0u64);
+        let (mut alive, mut pieces, mut instead, mut built, mut of_files) = (0u64, 0u64, 0u64, 0u64, 0u64);
         for t in self.taken().values() {
             alive += 1;
             pieces += if t.dealt { t.len } else { 0 };
+            instead += if t.instead.is_some() { t.len } else { 0 };
+            of_files += if t.file.is_some() { t.len } else { 0 };
             built += u64::from(t.built.is_some());
         }
         let stretch: u64 = self.dealt.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|s| s.1).sum();
         let ((taken, memory), (kept, pool)) = (self.structures.bytes(), self.pool.bytes());
         format!(
-            "structures: {} built ({} of the game's files, {} in place of an update), {} brought up to date, {} of instances ({} instances), {} calls for both kinds at once, {} made smaller; {} buffers unpacked and {} as they were, \
-             {} triangles kept; {alive} there ({built} built), {} MiB in pieces of the engine's {} MiB, {} MiB in all with {} MiB of memory, the last ends at {} MiB, triangles beside them {} of {} MiB, the last end at {} MiB; \
+            "structures: {} built ({} of the game's files, {} in place of an update), {} brought up to date, {} of instances ({} instances), {} calls for both kinds at once, {} made smaller{}; {} buffers unpacked and {} as they were, \
+             {} triangles kept; {alive} there ({built} built), {} MiB in pieces of the engine's {} MiB and {} among all others in place of such, {} MiB in all with {} MiB of memory, the last ends at {} MiB, triangles beside them {} of {} MiB, the last end at {} MiB; \
              {} sizes asked, {} taken, {} given back, {} without memory; geometries with nothing to build: {} by their records, {} for want of corners, beside full ones in {} structures; {} times one was named before it was built, {} times none was named; \
              of files {} given back that were no more, {} named that were another's; \
              {}; at most in a frame since the last line: \
              {} materials (16384 fit), {} new of files; {} frames with as many new ones as may be; {} of the engine's {} MiB counted; {} frames left structures out for want of room there, {} in all; \
-             the builds work in {} buffers of {} MiB{}",
+             the builds work in {} buffers of {} MiB{}{}",
             n(&c.built),
             n(&c.of_files),
             n(&c.anew),
@@ -1701,11 +1781,13 @@ impl Rays {
             n(&c.instances),
             n(&c.both_kinds),
             n(&c.made_small),
+            if n(&c.whole) == 0 { String::new() } else { format!(" ({} of them kept their full size)", n(&c.whole)) },
             n(&c.unpacked),
             n(&c.stood),
             n(&c.triangles),
             pieces >> 20,
             stretch >> 20,
+            instead >> 20,
             taken >> 20,
             memory >> 20,
             self.structures.end() >> 20,
@@ -1734,6 +1816,7 @@ impl Rays {
             n(&c.benches),
             n(&c.bench_bytes) >> 20,
             crate::engine::bvh_pool::corners_line(),
+            self.gauge.as_ref().map_or_else(String::new, |g| gauge::in_words(g.answered(), of_files)),
         )
     }
 }
@@ -1790,6 +1873,11 @@ fn apart(mut make: impl FnMut() -> Result<Field, String>) -> Result<(Field, Opti
         }
         others.push(field);
     }
+}
+
+/// Whether structures that are brought up to date keep their full size, for a card of `nvidia`'s and a game `on_wine` ([`Rays::stays_whole`]).
+fn keeps_whole(nvidia: bool, on_wine: bool, asked: bool) -> bool {
+    nvidia && on_wine && asked
 }
 
 /// Whether the card is one of NVIDIA's. (Its driver may stop for good where a structure that can be made smaller is brought up to date as one.)
@@ -1942,6 +2030,8 @@ fn empty(device: &ID3D12Device, own: &ID3D12Device5, queue: &ID3D12CommandQueue,
     Ok(([at, nobody], memory))
 }
 
+#[path = "rays_gauge.rs"]
+pub(super) mod gauge;
 #[path = "rays_far.rs"]
 pub(super) mod far;
 use far::Far;

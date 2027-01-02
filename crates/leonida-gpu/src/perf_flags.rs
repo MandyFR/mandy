@@ -1247,6 +1247,14 @@ pub(crate) fn stream_budget_elastic(fifths: bool) -> bool {
     said_or("LEONIDA_STREAM_BUDGET_ELASTIC", "elastic streamed pool budget on a small card", || !fifths)
 }
 
+/// Whether the elastic budget rises past the card's target while the title waits
+/// for loads that never get room (`LEONIDA_STREAM_BUDGET_WAITS`, `crate::pager`
+/// `waits_next`; on by default, `0` turns it off).
+pub(crate) fn stream_budget_waits() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on(&ON, "LEONIDA_STREAM_BUDGET_WAITS", "room for loads the title waits for past the card's target")
+}
+
 /// Whether ray-tracing builds and structure copies that title calls record one
 /// after another, of one level and on different memory, run beside each other
 /// on the card (`LEONIDA_RT_PARALLEL_BLAS`; on by default, `0` turns it off):

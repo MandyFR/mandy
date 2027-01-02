@@ -2368,13 +2368,13 @@ fn a_common_place_is_read_of_the_first_lane_in_an_amd_cards_finished_pixel_progr
     };
     let bounded = |first: bool| vec![(first, Some(600_000)), (first, Some(999_999))];
     for card in [Radeon::Rdna2, Radeon::Rdna3, Radeon::Later] {
-        for parts in (0..7).map(|n| 1 << n).chain([0, lean_part::RADEON, u32::MAX]) {
+        for parts in (0..7).map(|n| 1 << n).chain([0, lean_part::USUAL, u32::MAX]) {
             assert_eq!(made(Some(card), parts, true, false), bounded(true), "{card:?}, parts {parts:#x}");
             // (Said to differ, and told from the code to be one: `fold_uniform_wave_reads` takes the word back, and then it is one of these.)
             assert_eq!(made(Some(card), parts, true, true), bounded(true), "{card:?}, parts {parts:#x}, said to differ");
         }
         // (Pixel programs alone.)
-        assert_eq!(made(Some(card), lean_part::RADEON, false, false), bounded(false), "{card:?}");
+        assert_eq!(made(Some(card), lean_part::USUAL, false, false), bounded(false), "{card:?}");
     }
     assert_eq!(made(None, 0, true, false), bounded(false), "another maker's");
 }
@@ -2398,7 +2398,7 @@ fn a_program_said_to_have_a_place_for_each_lane_keeps_saying_so() {
         TEST_LEAN_PARTS.set(None);
         places.len()
     };
-    for parts in (0..7).map(|n| 1 << n).chain([0, lean_part::RADEON, u32::MAX]) {
+    for parts in (0..7).map(|n| 1 << n).chain([0, lean_part::USUAL, u32::MAX]) {
         assert_eq!(in_common(Some(Radeon::Rdna2), parts, DECALS_CUT), 0, "parts {parts:#x}");
         assert_ne!(in_common(Some(Radeon::Rdna2), parts, 1), 0, "parts {parts:#x}, another program");
         assert_ne!(in_common(Some(Radeon::Rdna3), parts, DECALS_CUT), 0, "parts {parts:#x}, another card");

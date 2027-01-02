@@ -4,7 +4,7 @@
 //! for the main thread and for the frame's list, queues the frame's recording jobs, sleeps for one after another, hands the lists of each over, and runs a few
 //! phases itself; the end of the frame is in the last of them. Most of a round it sleeps for a job. So the line names the job it slept for longest: when that
 //! was queued, taken, begun and done, how long its thread stood before it began, until the engine's workers had the lists of what is seen in the job's view,
-//! and what was noted inside it: slow settings of programs (the driver may compile one anew there), waits of ours ([`crate::render::slow`]), memory asked of Windows.
+//! and what was noted inside it ([`crate::render::slow`]): waits of ours, long calls of the driver (it may compile a program anew as that is set), memory asked of Windows.
 //!
 //! **Whose round.** A round goes from one end of a frame to the next, cut where the renderer is through with the frame and the engine is about to have it
 //! shown. (What the engine does there behind that, it waits for the card too, is in the next round.) The thread that feeds the queues shows the picture, as
@@ -14,9 +14,9 @@
 //! what is above that explains anything ([`told`]).
 //!
 //! That runs in every game, so it has to cost next to nothing: the borders are read off the processor's clock, a thread writes what it has to say of a job
-//! once, as that is done, and only what the render thread waited for longest is read. Waits below [`SHORT`] are not noted here. A frame sets thousands of
-//! programs, so those go by a clock that is cheaper still and goes on in steps ([`steps`]). How much a thread worked is asked for with jobs of [`LONG`] and
-//! more. Words are put together for a long frame alone. `LEONIDA_NATIVE_LONG_ROUNDS=0`: nothing of it is measured.
+//! once, as that is done, and only what the render thread waited for longest is read. Waits below [`SHORT`] are not noted here. How much a thread worked is
+//! asked for with jobs of [`LONG`] and more. Words are put together for a long frame alone. `LEONIDA_NATIVE_LONG_ROUNDS=0`: nothing of it is measured, and
+//! [`super::waits`] and [`super::longest`] say the longest of the last moments in its place.
 //!
 //! The places are those [`super::order`], [`super::phases`], [`super::waits`] and [`crate::render`] stand at already.
 use std::cell::RefCell;
@@ -26,9 +26,6 @@ use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use leonida_game::subrender::PhaseQueue;
-use windows_sys::Win32::Foundation::FILETIME;
-use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_READONLY, VirtualQuery};
-use windows_sys::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
 use windows_sys::Win32::System::Threading::{GetCurrentProcessorNumberEx, GetCurrentThread, GetCurrentThreadId};
 use windows_sys::Win32::System::WindowsProgramming::QueryThreadCycleTime;
 
@@ -43,19 +40,27 @@ const DONE_AT: usize = 0x18;
 /// Behind the semaphore a job waits for before it begins: the number of the view. (`+0x4FF0330` gives each phase of a view that semaphore, 0x20 bytes into the
 /// view's record, which has its number at 0x184; `+0x317F0` releases it, the end of the workers' jobs that gather what is seen there.)
 const VIEW_AT: usize = 0x184 - 0x20;
-/// The kinds of waits of [`slow`], and behind them what Windows was asked for.
+/// The kinds of waits of [`slow`], and behind them what Windows was asked for, and jobs of the render thread's own.
 const ASKED: usize = slow::KINDS;
-const KINDS: usize = ASKED + 1;
-/// The waits in which a thread does nothing itself. In the others, and as it sets a program, it may be at work: the driver compiles, Windows looks for memory.
-const STANDS: [slow::On; 7] = [slow::On::Programs, slow::On::Textures, slow::On::Card, slow::On::Screen, slow::On::Stood, slow::On::TextureBooks, slow::On::SpaceBooks];
+const ITS_JOBS: usize = ASKED + 1;
+const KINDS: usize = ITS_JOBS + 1;
+/// The waits in which a thread does nothing itself. In the others it may be at work: the driver compiles, Windows looks for memory.
+const STANDS: [usize; 8] = [
+    slow::On::Programs as usize,
+    slow::On::Textures as usize,
+    slow::On::Card as usize,
+    slow::On::Screen as usize,
+    slow::On::Stood as usize,
+    slow::On::TextureBooks as usize,
+    slow::On::SpaceBooks as usize,
+    ITS_JOBS,
+];
 /// A wait that took less is not noted here (nanoseconds).
 const SHORT: u64 = 50_000;
 /// A job of so many ticks is a long one: around a millisecond.
 const LONG: u64 = 3 << 20;
 /// A thread's last waits, of which some may lie inside the next one that is noted.
 const LAST: usize = 8;
-/// Programs that were slow to set by no more than one step of the clock were not (nanoseconds).
-const ONE_STEP: u64 = 1_100_000;
 /// So many rounds are kept (whoever shows a picture has just asked which is its own), and of so many when their last job was done and what had a name.
 const KEPT: usize = 4;
 const ROUNDS: usize = 31;
@@ -65,32 +70,6 @@ const ROUNDS: usize = 31;
 fn tick() -> u64 {
     // SAFETY: every x64 processor has it.
     unsafe { std::arch::x86_64::_rdtsc() }
-}
-
-/// Where every program of 64 bits sees Windows' clocks (`KUSER_SHARED_DATA`): since the start at 0x8, and the time of day at 0x14, both in 100 ns.
-const SHARED: usize = 0x7FFE_0000;
-
-/// Windows' clock since its start: it goes on by half a millisecond to a whole one at a time (under Wine perhaps by more), and a look at it is one read, where any
-/// other clock takes ten times as long. Who sees it go on over many short things has their time right all together as a rule, and each by a step at the most.
-#[inline]
-fn steps() -> u64 {
-    // SAFETY: nobody comes here before [`is_shared`] has looked there.
-    unsafe { ((SHARED + 0x8) as *const u64).read_volatile() }
-}
-
-/// Whether the clocks are where [`steps`] looks: the page can be read, and has the time of day that Windows says.
-fn is_shared() -> bool {
-    let (mut page, mut now) = (MEMORY_BASIC_INFORMATION::default(), FILETIME::default());
-    // SAFETY: questions with room for the answers; what is read after that can be read.
-    unsafe {
-        VirtualQuery(SHARED as *const _, &mut page, size_of_val(&page));
-        if page.State != MEM_COMMIT || page.Protect != PAGE_READONLY {
-            return false;
-        }
-        GetSystemTimeAsFileTime(&mut now);
-        let there = ((SHARED + 0x14) as *const u64).read_unaligned();
-        there.abs_diff(u64::from(now.dwHighDateTime) << 32 | u64::from(now.dwLowDateTime)) < 10_000_000
-    }
 }
 
 /// The ticks the calling thread has been on a processor for.
@@ -142,23 +121,15 @@ struct Asked {
 struct Noted {
     /// Of each kind how long (nanoseconds) and how often. A wait inside another counts as what it was itself.
     kinds: [(u64, u32); KINDS],
-    /// Programs that were being set as the clock went on ([`steps`], nanoseconds): all together, the longest, how many.
-    sets: (u64, u64, u32),
     asked: Option<Asked>,
 }
 
 impl Noted {
-    /// Those that were slow for sure.
-    fn slow_sets(&self) -> (u64, u64, u32) {
-        if self.sets.1 > ONE_STEP { self.sets } else { (0, 0, 0) }
-    }
-
     /// What it stood in, and the rest: in ticks.
     fn parts(&self, per_ms: f64) -> [u64; 2] {
-        let of = |kinds: &mut dyn Iterator<Item = usize>| kinds.map(|k| self.kinds[k].0).sum::<u64>();
-        let stood = of(&mut STANDS.iter().map(|&k| k as usize));
-        let rest = self.slow_sets().0 + of(&mut (0..KINDS)) - stood;
-        [stood, rest].map(|ns| (ns as f64 / 1e6 * per_ms) as u64)
+        let stood: u64 = STANDS.iter().map(|&k| self.kinds[k].0).sum();
+        let all: u64 = self.kinds.iter().map(|k| k.0).sum();
+        [stood, all - stood].map(|ns| (ns as f64 / 1e6 * per_ms) as u64)
     }
 
     /// All of it, in ticks.
@@ -169,15 +140,15 @@ impl Noted {
     fn say(&self, line: &mut String) {
         /// No more kinds of waits are named.
         const NAMED: usize = 3;
-        let (all, longest, n) = self.slow_sets();
         let mut parts = Vec::new();
-        if n > 0 {
-            parts.push(format!("{n} slow settings of programs {:.1} ms (the longest {:.1})", all as f64 / 1e6, longest as f64 / 1e6));
-        }
         let mut kinds: Vec<_> = self.kinds.iter().enumerate().filter(|(_, k)| k.1 > 0).collect();
         kinds.sort_by_key(|(_, k)| std::cmp::Reverse(k.0));
         for (kind, (time, n)) in kinds.into_iter().take(NAMED) {
-            let name = if kind == ASKED { "asking Windows for memory" } else { slow::called(kind) };
+            let name = match kind {
+                ASKED => "asking Windows for memory",
+                ITS_JOBS => "waiting for jobs of its own",
+                _ => slow::called(kind),
+            };
             parts.push(format!("{name} {:.1} ms ({n})", *time as f64 / 1e6));
         }
         if let Some(Asked { what, of, bytes, took }) = self.asked.filter(|a| a.took >= 1_000_000) {
@@ -214,7 +185,7 @@ impl Mine {
         job: 0,
         semaphore: 0,
         taken: 0,
-        noted: Noted { kinds: [(0, 0); KINDS], sets: (0, 0, 0), asked: None },
+        noted: Noted { kinds: [(0, 0); KINDS], asked: None },
         last: [(0, 0); LAST],
         top: 0,
         kept: 0,
@@ -245,13 +216,6 @@ impl Mine {
         let (time, times) = &mut self.noted.kinds[kind];
         *time += all.saturating_sub(inside);
         *times += 1;
-    }
-
-    fn set(&mut self, took: u64) {
-        if self.open {
-            let (all, longest, n) = &mut self.noted.sets;
-            (*all, *longest, *n) = (*all + took, took.max(*longest), *n + 1);
-        }
     }
 }
 
@@ -357,8 +321,6 @@ impl Round {
         for (all, one) in self.noted.kinds.iter_mut().zip(noted.kinds) {
             *all = (all.0 + one.0, all.1 + one.1);
         }
-        let (sets, one) = (&mut self.noted.sets, noted.sets);
-        *sets = (sets.0 + one.0, sets.1.max(one.1), sets.2 + one.2);
         if noted.asked.map_or(0, |a| a.took) > self.noted.asked.map_or(0, |a| a.took) {
             self.noted.asked = noted.asked;
         }
@@ -493,8 +455,7 @@ impl Engines {
 
 struct Books {
     on: AtomicBool,
-    /// Programs are timed as well: there is a clock for it. And so are the render thread's waits for the main thread and for its list.
-    sets: AtomicBool,
+    /// The render thread's waits for the main thread and for its list are timed as well.
     waits: AtomicBool,
     engines: OnceLock<Engines>,
     done: [Place; JOBS],
@@ -531,7 +492,6 @@ impl Books {
     const fn new() -> Books {
         Books {
             on: AtomicBool::new(false),
-            sets: AtomicBool::new(false),
             waits: AtomicBool::new(false),
             engines: OnceLock::new(),
             done: [const { Place(Mutex::new(NO_DONE)) }; JOBS],
@@ -730,12 +690,9 @@ pub(super) fn wanted() -> bool {
     super::enabled(SWITCH)
 }
 
-/// The render thread's two waits go through ours ([`list`], [`main`]), or why not: then those times are `elsewhere`.
-pub(super) fn hooked(both: Result<(), String>) {
-    match both {
-        Ok(()) => BOOKS.waits.store(true, Relaxed),
-        Err(why) => tracing::warn!("long frames: how long the render thread waits for the main thread and for its list is not said: {why}"),
-    }
+/// The render thread's two waits go through ours from now on ([`waits`]). Until somebody says so those times are `elsewhere`.
+pub(super) fn hooked() {
+    BOOKS.waits.store(true, Relaxed);
 }
 
 /// Begins to, unless told not to. `base`: where the program is; `queue`: where it has its jobs.
@@ -746,22 +703,25 @@ pub(super) fn begin(base: usize, queue: &PhaseQueue) {
     let engines = Engines { first: base + queue.tasks, size: queue.task_size, phase_at: queue.phase_at, waits_at: queue.waits_at };
     if BOOKS.engines.set(engines).is_ok() {
         per_ms();
-        let clock = is_shared();
-        BOOKS.sets.store(clock, Relaxed);
         BOOKS.on.store(true, Relaxed);
-        let but = if clock { "" } else { "; not which programs were slow to set, for want of a clock" };
-        tracing::info!("long frames: their line says what the render thread did, and for which job it slept longest{but} ({SWITCH})");
+        tracing::info!("long frames: their line says what the render thread did, and for which job it slept longest ({SWITCH})");
     }
 }
 
-/// The render thread waits for the main thread, in `f`.
-pub(super) fn main(f: impl FnOnce()) {
-    if on() { WAY.with(|way| books().waits(way, |round| &mut round.main, f)) } else { f() }
+/// The render thread waits in `f` for the frame's `list`, or else for the main thread.
+pub(super) fn waits(list: bool, f: impl FnOnce()) {
+    if on() { WAY.with(|way| books().waits(way, |round| if list { &mut round.listed } else { &mut round.main }, f)) } else { f() }
 }
 
-/// It waits for the frame's list, in `f`.
-pub(super) fn list(f: impl FnOnce()) {
-    if on() { WAY.with(|way| books().waits(way, |round| &mut round.listed, f)) } else { f() }
+/// It waits in `f` for jobs of its own, in one of its phases.
+pub(super) fn its_jobs(f: impl FnOnce()) {
+    if !on() {
+        return f();
+    }
+    let began = Instant::now();
+    f();
+    let [began, over] = [began, Instant::now()].map(crate::render::noted_at);
+    noted(ITS_JOBS, began, over);
 }
 
 /// It has queued `job`, the `index`th in a row, of this kind.
@@ -823,21 +783,6 @@ fn asks(mine: &mut Mine, what: &'static str, of: &'static str, bytes: u64, began
     if mine.open && took > mine.noted.asked.map_or(0, |a| a.took) {
         mine.noted.asked = Some(Asked { what, of, bytes, took });
     }
-}
-
-/// It sets a program in a list, in `f`.
-#[inline]
-pub(crate) fn sets<T>(f: impl FnOnce() -> T) -> T {
-    if !books().sets.load(Relaxed) {
-        return f();
-    }
-    let began = steps();
-    let answer = f();
-    let took = 100 * steps().saturating_sub(began);
-    if took != 0 {
-        MINE.with(|mine| mine.borrow_mut().set(took));
-    }
-    answer
 }
 
 /// A picture is shown, long or not: the number of its round. None: none ended since the one before had its own, or nothing is measured.

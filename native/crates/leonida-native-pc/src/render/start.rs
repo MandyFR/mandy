@@ -228,6 +228,10 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
         thread("pc-targets".into(), Box::new(move || super::targets_ahead::work(&textures, &folder, &budget)))?;
     }
     {
+        let textures = r.textures.clone();
+        thread("pc-target-spares".into(), Box::new(move || super::target_spares::work(&textures)))?;
+    }
+    {
         let f = files.clone();
         thread("pc-files".into(), Box::new(move || f.work()))?;
     }
@@ -253,8 +257,9 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
         thread("pc-stands".into(), Box::new(move || super::standing::work(&l)))?;
     }
     {
-        let (r, mapper) = (r.clone(), r.space.mapper().clone());
+        let (r, mapper, space, l) = (r.clone(), r.space.mapper().clone(), r.space.clone(), lists.clone());
         thread("pc-memory".into(), Box::new(move || r.space.work()))?;
+        thread("pc-close-up".into(), Box::new(move || space.work_close_up(&*l)))?;
         let copies = mapper.clone();
         thread("pc-mapping".into(), Box::new(move || mapper.work()))?;
         thread("pc-copies".into(), Box::new(move || copies.work_copies()))?;
@@ -284,6 +289,10 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
         thread("pc-pipelines".into(), Box::new(turns))?;
     }
     {
+        let (r, device) = (r.clone(), device.clone());
+        thread("pc-takes-in".into(), Box::new(move || super::taken_in::work(&device, &|| r.programs.pipelines.in_use())))?;
+    }
+    {
         let r = r.clone();
         let build = blake3::Hash::from_hex(crate::title::BUILD).ok();
         // SAFETY: the engine's own time of its last frame, eight bytes at an address of eight's multiple, there as long as the program is. It is only
@@ -295,6 +304,7 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
                 std::thread::sleep(Duration::from_millis(250));
                 since = beats.and_then(|beats| alive(beats, r.programs.waiting(), since));
                 super::ours::follow(r.programs.made(), r.programs.waiting());
+                r.views.one_more_heap();
             }
         };
         thread("pc-alive".into(), Box::new(turns))?;
@@ -309,9 +319,10 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
             r.programs.ahead(&before);
             let began = Instant::now();
             let others = r.programs.usual(&lists, &before);
-            let usual = others.len();
+            let fades = r.programs.fades(&before, &others);
+            let (usual, fade) = (others.len(), fades.len());
             let took = began.elapsed().as_secs_f64() * 1000.0;
-            tracing::info!("PC renderer: made ahead: of {} pipelines this PC drew with, and {usual} more that runs usually draw with ({took:.0} ms)", before.len());
+            tracing::info!("PC renderer: made ahead: of {} pipelines this PC drew with, and {usual} more that runs usually draw with, and {fade} that these fade with ({took:.0} ms)", before.len());
             match driver::wake(&device) {
                 Ok(took) => tracing::info!("PC renderer: the driver's compiler is awake after {:.0} ms", took.as_secs_f64() * 1000.0),
                 Err(why) => tracing::warn!(why, "PC renderer: the driver's compiler was not woken"),
@@ -321,10 +332,10 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
                 tracing::info!("PC renderer: {new} pipelines the last runs met are compiled and kept");
             }
             // (Where the step before play did not say that nothing is missing, most of the others are not on disk, and each would be a compile.)
-            let room = if prepared { preload.saturating_sub(before.len() + usual) } else { 0 };
+            let room = if prepared { preload.saturating_sub(before.len() + usual + fade) } else { 0 };
             if room > 0 {
                 let all = lists.iter().flat_map(|list| created::pipelines(list).unwrap_or_default()).chain(prepare::elsewhere(&pack).cloned());
-                let more = preload::likely(all.collect(), [before, others].concat(), room);
+                let more = preload::likely(all.collect(), [before, others, fades].concat(), room);
                 preload::fill(&r.programs, &more);
             }
         };

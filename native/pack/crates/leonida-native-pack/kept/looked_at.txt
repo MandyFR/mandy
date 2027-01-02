@@ -1,10 +1,10 @@
 # The converter without the entries of its tables by program (tests/released.rs), as it was when somebody last looked at what a change of it alters:
 # its digest, and how that was looked at. Then what each kind of card gets of it. Written by the test note_what_was_looked_at, but for the how.
-681ca211fa33bd84 56f9728107 alone: whether a test may open this PC's own card (emit/host.rs, which runs what was made and makes nothing, and packed_tests.rs). Read, no pack held against another: no program is translated by either file, and what each kind of card gets, below, is as it was.
+840bee107a7403db SAY HERE HOW IT WAS LOOKED AT
 nvidia-32 682839769583cd8c nvidia lean waves-of-32 rays mesh-rows-unknown layer-gradients endless-light
 amd-64-rdna2 682839769583cd8c amd rays
 amd-64-rdna3 682839769583cd8c amd rays helper-at-entry
 amd-64-later 682839769583cd8c amd rays fog-translated fog-exact whole-waves
-intel-32 94d2795928258ec7 waves-of-32 rays sparing-barycentrics joined-additions
-intel-32-without-barycentrics 94d2795928258ec7 waves-of-32 rays sparing-barycentrics no-barycentrics joined-additions
-other-32 94d2795928258ec7 waves-of-32 rays sparing-barycentrics
+intel-32 682839769583cd8c waves-of-32 rays sparing-barycentrics joined-additions
+intel-32-without-barycentrics 682839769583cd8c waves-of-32 rays sparing-barycentrics no-barycentrics joined-additions
+other-32 682839769583cd8c waves-of-32 rays sparing-barycentrics

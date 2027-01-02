@@ -215,8 +215,15 @@ impl Module {
 
     /// `UMin(shift, limit)` and `limit` less that, at place `at` of block `b`.
     fn bound_shift(&mut self, b: usize, at: &mut usize, shift: u32, limit: V, i32t: Ty) -> (V, V) {
-        let s = self.emit_dx_op(b, "binary.i32", Attr::ReadNone, i32t, 40, &[V::Inst(shift), limit]);
-        self.place_last(b, at);
+        // (A few bits of a word, as most are, cannot reach it.)
+        let small = crate::emit::fields_once() && self.int_k(limit).is_some_and(|k| self.upper_bound(V::Inst(shift), 8) <= k.1);
+        let s = if small {
+            V::Inst(shift)
+        } else {
+            let s = self.emit_dx_op(b, "binary.i32", Attr::ReadNone, i32t, 40, &[V::Inst(shift), limit]);
+            self.place_last(b, at);
+            s
+        };
         let room = self.bin(b, Bin::Sub, limit, s);
         self.place_last(b, at);
         (s, room)
@@ -1333,7 +1340,7 @@ impl Module {
 
     /// Whether `view` is a handle annotated in place as no UAV (bit 12 of the first word of
     /// its properties clear).
-    fn read_only_view(&self, view: V) -> bool {
+    pub(super) fn read_only_view(&self, view: V) -> bool {
         let Some(Op::Call(f, args)) = self.op_of(view) else {
             return false;
         };

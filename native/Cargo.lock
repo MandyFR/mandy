@@ -456,6 +456,7 @@ dependencies = [
  "leonida-tracy",
  "leonida-wide",
  "memchr",
+ "mimalloc",
  "tracing",
  "windows",
  "windows-core",

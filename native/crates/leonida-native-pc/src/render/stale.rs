@@ -11,6 +11,7 @@
 //! rest by itself: so the textures of the files went, which the picture is made of, and the forgotten ones stayed. What is surely over with counts least
 //! instead. Nothing of it is lost, and it counts as before from the moment something is done with it again.
 //! `LEONIDA_NATIVE_OVER_GOES_FIRST=0`: it counts as all others do.
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -157,10 +158,65 @@ pub(super) fn over_with(all: &[Lies], now: u32) -> Vec<bool> {
     all.iter().map(|l| (now.saturating_sub(l.last) >= OLD_PICTURE && picture(l)) || (is_old(l.last, now) && (larger(l) || over(l)))).collect()
 }
 
+/// What counts most when the card has not enough for everybody (`LEONIDA_NATIVE_KEEP_ON_CARD`).
+///
+/// Of what is drawn into Windows puts the small ones away first. But a program that reads one of them over the bus takes several times as long, however small it is, and
+/// they are little memory together. (A guess from other players' logs, so it is for trying. Origin: NOTICE.md.)
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Keeps {
+    Nothing,
+    /// `1`: pictures the card writes, of up to 16 MiB.
+    Small,
+    /// `2`: those of up to 64 MiB, and the memory of the engine's buffers.
+    More,
+}
+
+fn keeps(said: Option<&str>) -> Keeps {
+    match said.map(str::trim) {
+        Some("1") => Keeps::Small,
+        Some("2") => Keeps::More,
+        _ => Keeps::Nothing,
+    }
+}
+
+fn asked() -> Keeps {
+    static ASKED: OnceLock<Keeps> = OnceLock::new();
+    *ASKED.get_or_init(|| keeps(std::env::var("LEONIDA_NATIVE_KEEP_ON_CARD").ok().as_deref()))
+}
+
+/// Whether a texture of so many bytes, with these flags on the card, is one of those.
+pub(super) fn goes_last(bytes: u64, flags: u32) -> bool {
+    comes_first(asked(), bytes, flags)
+}
+
+/// Whether the memory of the engine's buffers is.
+pub(super) fn buffers_go_last() -> bool {
+    asked() == Keeps::More
+}
+
+fn comes_first(keeps: Keeps, bytes: u64, flags: u32) -> bool {
+    const WRITTEN: i32 = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0 | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0;
+    let most = match keeps {
+        Keeps::Nothing => return false,
+        Keeps::Small => 16 << 20,
+        Keeps::More => 64 << 20,
+    };
+    flags & WRITTEN as u32 != 0 && bytes <= most
+}
+
+/// These count most.
+pub(super) fn count_most(these: &[ID3D12Resource]) {
+    rank(these, D3D12_RESIDENCY_PRIORITY_MAXIMUM);
+}
+
 /// These count least when the card has not enough for everybody, or as much as others that are drawn into.
 pub(super) fn count(these: &[ID3D12Resource], least: bool) {
+    rank(these, if least { D3D12_RESIDENCY_PRIORITY_MINIMUM } else { D3D12_RESIDENCY_PRIORITY_HIGH });
+}
+
+fn rank(these: &[ID3D12Resource], how: D3D12_RESIDENCY_PRIORITY) {
     let Some(one) = these.first() else { return };
-    let how = vec![if least { D3D12_RESIDENCY_PRIORITY_MINIMUM } else { D3D12_RESIDENCY_PRIORITY_HIGH }; these.len()];
+    let how = vec![how; these.len()];
     let all: Vec<Option<ID3D12Pageable>> = these.iter().map(|r| r.cast().ok()).collect();
     let mut device: Option<ID3D12Device1> = None;
     // SAFETY: live textures with memory of their own; both lists live for the call. (If it fails they count as they did.)
@@ -190,6 +246,21 @@ mod tests {
         assert_eq!(would_share(&[(vec![1, 2], 200), (vec![2, 1], 300)]), (2, 200), "the larger one stays");
         // One over the ends of two others, which have none together.
         assert_eq!(would_share(&[(vec![1, 2], 200), (vec![2, 3], 200), (vec![3, 4], 200), (vec![5], 50)]), (3, 200));
+    }
+
+    #[test]
+    fn small_pictures_the_card_writes_count_most_where_that_is_asked_for() {
+        assert_eq!([None, Some("0"), Some(" 1 "), Some("2"), Some("3")].map(keeps), [Keeps::Nothing, Keeps::Nothing, Keeps::Small, Keeps::More, Keeps::Nothing]);
+        const MIB: u64 = 1 << 20;
+        // A target, depth, what shaders write, and a target they write.
+        for flags in [1, 2, 4, 5] {
+            let first = |keeps| [MIB / 16, 16 * MIB, 17 * MIB, 64 * MIB, 65 * MIB].map(|bytes| comes_first(keeps, bytes, flags));
+            assert_eq!(first(Keeps::Nothing), [false; 5]);
+            assert_eq!(first(Keeps::Small), [true, true, false, false, false]);
+            assert_eq!(first(Keeps::More), [true, true, true, true, false]);
+        }
+        // What is only read (8: no shader reads it).
+        assert!(!comes_first(Keeps::More, MIB, 0) && !comes_first(Keeps::More, MIB, 8));
     }
 
     /// The interface's pictures after the map was shown, at 2560x1440 from 1704x960, beside the wide maps of shadows every frame writes (sizes of a real run).

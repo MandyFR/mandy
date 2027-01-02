@@ -48,7 +48,7 @@ use super::leave_out;
 use super::pack::{Code, Pack};
 use super::plan::{Plan, Source};
 use super::slow::{self, On};
-use super::{by_depth, depth16, joined, rectangles, rootsig, sampler_places, values};
+use super::{by_depth, depth16, joined, list_bias, rectangles, rootsig, sampler_places, values};
 
 /// shaders/quad_mask.hlsl, as its header says how.
 pub const QUAD_MASK_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/quad_mask.dxil"));
@@ -93,6 +93,8 @@ pub struct Made {
     /// list has to have both set (`SetDescriptorHeaps`) before it sets a signature.
     pub signature: Option<ID3D12RootSignature>,
     pub rectangles: Rectangles,
+    /// It has no depth bias of its own: the list has to be told one whenever it is set ([`list_bias`]).
+    pub(super) listed: bool,
     /// The state, in a box of its own. Null: there is none (yet, or any more).
     state: AtomicPtr<State>,
     /// Why there is none and never will be.
@@ -104,8 +106,8 @@ pub struct Made {
     asked: AtomicU8,
     /// What its state is made of. None: there will be none.
     recipe: Option<Recipe>,
-    /// By what its description says ([`super::ahead::name_of`]).
-    name: Name,
+    /// By what its description says ([`super::ahead::name_of`]): the first one's, where several share it.
+    pub(super) said: Name,
     /// The last turn ([`Pipelines::turn`]) in which a draw wanted it. 0: none did.
     last: AtomicU32,
     /// Since when a thread makes it, by [`clock`]. 0: none does.
@@ -269,25 +271,20 @@ impl Made {
     /// first set, and not to guard that.
     pub fn set(&self, list: &ID3D12GraphicsCommandList) -> bool {
         let Some(State { state, used, sets, .. }) = self.there() else { return false };
-        let began = slow::begins();
-        let set = || {
-            #[cfg(test)]
-            std::thread::sleep(tests::TAKES_TO_SET.get());
-            // SAFETY: a live list. (It does not hold on to the state: that stays until the card is through with every list that may have it.)
-            unsafe { list.SetPipelineState(state) };
-        };
+        let (began, at) = (slow::begins(), super::taken_in::begins());
+        // SAFETY: a live list. (It does not hold on to the state: that stays until the card is through with every list that may have it.)
+        let set = || unsafe { list.SetPipelineState(state) };
         let mut first = false;
-        crate::engine::round::sets(|| {
-            used.get_or_init(|| {
-                first = true;
-                set();
-                // (In a list that is noted, too: the others wait here until the driver has it.)
-                super::noted::done_here();
-            });
-            if !first {
-                set();
-            }
+        used.get_or_init(|| {
+            first = true;
+            set();
+            // (In a list that is noted, too: the others wait here until the driver has it.)
+            super::noted::done_here();
         });
+        if !first {
+            set();
+        }
+        super::taken_in::is_over(at, began.is_some());
         if began.is_some() {
             slow::is_over(began, || format!("to set {}", self.past()));
             sets.fetch_add(1, Ordering::Relaxed);
@@ -331,11 +328,17 @@ impl Made {
 
     /// For whoever began to make it.
     fn finish(&self, result: Result<ID3D12PipelineState, String>) {
+        self.finish_as(result, false);
+    }
+
+    /// The same. `set`: some list had the state set already.
+    fn finish_as(&self, result: Result<ID3D12PipelineState, String>, set: bool) {
         let mut done = lock(&self.done);
         self.since.store(0, Ordering::Release);
         match result {
             Ok(state) => {
-                let state = State { state, used: OnceLock::new(), born: Instant::now(), sets: AtomicU32::new(0) };
+                let used = if set { OnceLock::from(()) } else { OnceLock::new() };
+                let state = State { state, used, born: Instant::now(), sets: AtomicU32::new(0) };
                 // (First: whoever finds the state finds it put off no more.)
                 self.tries.store(0, Ordering::Release);
                 self.state.store(Box::into_raw(Box::new(state)), Ordering::SeqCst);
@@ -422,13 +425,14 @@ impl Made {
             plan,
             signature,
             rectangles,
+            listed: false,
             state: AtomicPtr::default(),
             failed: OnceLock::new(),
             done: Mutex::new(false),
             told: Condvar::new(),
             asked: AtomicU8::new(NOT_ASKED),
             recipe,
-            name,
+            said: name,
             last: AtomicU32::new(0),
             since: AtomicU64::new(0),
             tries: AtomicU8::new(0),
@@ -501,7 +505,9 @@ struct Shared {
     /// How many of them a draw came to wait for.
     raised: AtomicU64,
     formats: Formats,
-    /// By [`key`].
+    /// Lists set the depth bias of shadows ([`list_bias`]).
+    list_bias: bool,
+    /// By [`key_of`].
     all: Mutex<HashMap<Vec<u8>, Arc<Made>>>,
     /// By their bytes, with the plans over each.
     signatures: Mutex<HashMap<Vec<u8>, (ID3D12RootSignature, Vec<Arc<Plan>>)>>,
@@ -526,6 +532,8 @@ struct Shared {
     /// States taken away, and when: lists begun before that may still have them.
     going: Mutex<VecDeque<(Instant, Vec<Box<State>>)>>,
     gone: AtomicU64,
+    /// Lists in which a new state is set for the first time ([`Self::set_once`]): as many as threads ever were at it at a time.
+    lanes: Mutex<Vec<super::taken_in::Lane>>,
 }
 
 /// A thread that makes something nobody waits for yet, at a low rank. When a draw does wait for it, whoever records that draw raises it.
@@ -576,6 +584,11 @@ impl Pipelines {
 
     /// The same, which keeps what the driver makes.
     pub(crate) fn with(device: &ID3D12Device, pack: Arc<Pack>, threads: usize, compiled: Option<Compiled>) -> Result<Self, String> {
+        Self::biased(device, pack, threads, compiled, list_bias::on(device))
+    }
+
+    /// `list_bias`: lists set the depth bias of shadows.
+    pub(super) fn biased(device: &ID3D12Device, pack: Arc<Pack>, threads: usize, compiled: Option<Compiled>, list_bias: bool) -> Result<Self, String> {
         let shared = Arc::new(Shared {
             #[cfg(test)]
             stacks: Mutex::default(),
@@ -592,6 +605,7 @@ impl Pipelines {
             makers: Mutex::default(),
             raised: AtomicU64::new(0),
             formats: Formats::of(device),
+            list_bias,
             all: Mutex::default(),
             signatures: Mutex::default(),
             queues: Mutex::default(),
@@ -609,6 +623,7 @@ impl Pipelines {
             there: Mutex::default(),
             going: Mutex::default(),
             gone: AtomicU64::new(0),
+            lanes: Mutex::default(),
         });
         let start = |n| {
             let shared = shared.clone();
@@ -751,6 +766,17 @@ impl Pipelines {
         Ok((recipe.missing(name, compiled, s.finished.get(), s.broken.get(), &s.leave_out), name))
     }
 
+    /// Whether this one's depth bias is the list's: others that differ in that alone are kept under the same name.
+    pub(super) fn listed(&self, of: &Pipeline) -> bool {
+        self.shared.listed(of)
+    }
+
+    /// The name a pipeline is kept under.
+    #[cfg(test)]
+    pub(super) fn kept_as(&self, of: &Pipeline) -> Name {
+        self.shared.recipe(of, false).unwrap().1.code(&self.shared.pack, None).unwrap().2
+    }
+
     /// What the driver has to do for a pipeline whose programs are new to it, in milliseconds of a thread: by how long their code is. (From 1,500 of
     /// the engine's on a Ryzen 7800X3D, 12-23. What counts is how they compare.)
     pub(crate) fn work(&self, of: &Pipeline) -> u32 {
@@ -878,9 +904,19 @@ impl Pipelines {
 
     /// The names of the pipelines draws wanted since a turn, the latest first.
     pub(crate) fn wanted_since(&self, turn: u32) -> Vec<Name> {
-        let mut of: Vec<(u32, Name)> = lock(&self.shared.there).iter().map(|m| (m.last.load(Ordering::Relaxed), m.name)).filter(|(last, _)| *last >= turn.max(1)).collect();
+        let mut of: Vec<(u32, Name)> = lock(&self.shared.there).iter().map(|m| (m.last.load(Ordering::Relaxed), m.said)).filter(|(last, _)| *last >= turn.max(1)).collect();
         of.sort_by_key(|(last, _)| std::cmp::Reverse(*last));
         of.into_iter().map(|(_, name)| name).collect()
+    }
+
+    /// The states draws wanted in this turn or the one before, without those no list has had set yet ([`super::taken_in`]).
+    pub(crate) fn in_use(&self) -> Vec<ID3D12PipelineState> {
+        let s = &*self.shared;
+        let now = s.turn.load(Ordering::Relaxed);
+        let wanted = |m: &&Arc<Made>| m.last.load(Ordering::Relaxed).saturating_add(1) >= now;
+        // (Those stay for [`STAYS`] turns.)
+        let set = |m: &Arc<Made>| m.there().filter(|t| t.used.get().is_some()).map(|t| t.state.clone());
+        lock(&s.there).iter().filter(wanted).filter_map(set).collect()
     }
 
     /// What is kept on disk, in words.
@@ -921,10 +957,14 @@ impl Drop for Made {
 }
 
 impl Shared {
+    fn listed(&self, of: &Pipeline) -> bool {
+        self.list_bias && of.graphics.as_ref().is_some_and(|g| list_bias::of(g).is_some())
+    }
+
     /// `next`: not behind what is made ahead already.
     fn ask(&self, of: &Pipeline, quad: bool, urgency: u8, next: bool) -> Arc<Made> {
         let quad = quad && of.compute.is_none();
-        let key = key(of, quad);
+        let key = key_of(of, quad, self.listed(of));
         let known = lock(&self.all).get(&key).cloned();
         let made = known.unwrap_or_else(|| {
             let name = compiled::name(NAMELESS, &key);
@@ -995,16 +1035,24 @@ impl Shared {
     /// Everything but the pipeline state.
     fn describe(&self, of: &Pipeline, quad: bool, name: Name) -> Result<Made, String> {
         let (plan, recipe) = self.recipe(of, quad)?;
-        Ok(Made::new(plan, Some(recipe.signature.clone()), recipe.rectangles, Some(recipe), name))
+        let mut made = Made::new(plan, Some(recipe.signature.clone()), recipe.rectangles, Some(recipe), name);
+        if self.listed(of) {
+            (made.listed, made.said) = (true, super::ahead::name_of(of, quad));
+        }
+        Ok(made)
     }
 
     /// What a pipeline reads, and what it is made of.
     fn recipe(&self, of: &Pipeline, quad: bool) -> Result<(Arc<Plan>, Recipe), String> {
         let mut programs = Programs::of(&self.pack, of, quad)?;
-        let thinner = plain_raster(of);
+        let (thinner, listed) = (plain_raster(of), self.listed(of));
         let held = of.graphics.as_ref().filter(|_| masks_are_held()).and_then(|g| with_masks_held(&g.blend, &g.targets));
         let mut state = of.graphics.as_ref().map(|g| self.state_of(g, held.as_ref().unwrap_or(&g.blend), quad, thinner));
-        let by_depth = by_depth::spare(&self.pack, &mut programs, state.as_mut());
+        // (Not with a depth bias, and one the list sets is not seen any more here.)
+        let by_depth = !listed && by_depth::spare(&self.pack, &mut programs, state.as_mut());
+        if let Some(g) = state.as_mut().filter(|_| listed) {
+            g.rasterizer = list_bias::without(g.rasterizer);
+        }
         let inputs = programs.first.stage == Stage::Vertex && of.graphics.as_ref().is_some_and(|g| !g.inputs.is_empty());
         let mut stages = vec![(programs.first.stage, &*programs.first.bindings)];
         match &programs.pixel {
@@ -1013,7 +1061,7 @@ impl Shared {
             Pixel::MaskAlone => stages.push((Stage::Quad, &QUAD_MASK_BINDINGS)),
         }
         let rootsig::Signature { bytes, plan } = rootsig::build(&stages, inputs, constants_end(of.compute)).map_err(|e| self.wrong(&programs, e))?;
-        let mut name = compiled::name(compiled::name(NAMELESS, &key(of, quad)), &bytes);
+        let mut name = compiled::name(compiled::name(NAMELESS, &key_of(of, quad, listed)), &bytes);
         if thinner {
             // (Another pipeline than the one that may lie on disk under the engine's name.)
             name = compiled::name(name, b"plain raster");
@@ -1033,7 +1081,7 @@ impl Shared {
         if !lasting && !self.said.swap(true, Ordering::AcqRel) {
             tracing::warn!("PC renderer: {programs}: a sampler that is not in the list; such pipelines are compiled anew in every run");
         }
-        Ok((plan, Recipe { signature, programs, rectangles, graphics: state, name, lasting }))
+        Ok((plan, Recipe { signature, programs, rectangles, graphics: state, listed, name, lasting }))
     }
 
     fn wrong(&self, programs: &Programs, why: impl std::fmt::Display) -> String {
@@ -1111,6 +1159,21 @@ impl Shared {
         }
     }
 
+    /// The driver finishes a state when a list has it set for the first time, which takes up to some milliseconds: whoever made it does that, before anybody
+    /// else has it, in a list nobody runs ([`super::taken_in`]). Whether it was done; if not, the first draw does it.
+    fn set_once(&self, state: &ID3D12PipelineState) -> bool {
+        if !super::taken_in::on() || super::taken_in::looked_into() {
+            return false;
+        }
+        let lane = lock(&self.lanes).pop();
+        let Some(lane) = lane.or_else(|| super::taken_in::Lane::new(&self.device).ok()) else { return false };
+        let done = lane.first(state).is_ok();
+        if done {
+            lock(&self.lanes).push(lane);
+        }
+        done
+    }
+
     /// The first of what draws want, else the first of what is made ahead (then `true` beside it). Waits for one; none when it is over.
     fn next(&self) -> Option<(Arc<Made>, bool)> {
         let mut q = lock(&self.queues);
@@ -1149,6 +1212,11 @@ impl Shared {
             recipe.make(&self.device, &self.pack, self.compiled.as_ref(), self.broken.get(), &self.leave_out)
         };
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(make)).unwrap_or_else(|_| Err("its making panicked".to_owned()));
+        // (What it is kept as, if it came from disk.)
+        let (name, result) = match result {
+            Ok((state, name)) => (name, Ok((state, name.is_some()))),
+            Err(why) => (None, Err(why)),
+        };
         let micros = began.elapsed().as_micros() as u64;
         if now && began.elapsed() >= LONG && self.long.fetch_add(1, Ordering::AcqRel) < TOLD {
             let from = match &result {
@@ -1159,7 +1227,7 @@ impl Shared {
             tracing::info!("PC renderer: {}: a draw waited {:.0} ms for it ({from}); its thread was at work for {:.0} % of that", recipe.programs, micros as f64 / 1000.0, at_work.share());
         }
         // (Only what a draw waits for: where many threads are at the driver at once, all of them are slower.)
-        let work = (now && matches!(result, Ok((_, true)))).then(|| worked(micros, at_work.share()));
+        let work = name.filter(|_| now).map(|name| (name, worked(micros, at_work.share())));
         match &result {
             Ok((_, false)) => _ = slow::spent(On::Compiled, began),
             Ok(_) if began.elapsed() >= LONG && at_work.share() < 50.0 => _ = slow::spent(On::Stood, began),
@@ -1199,9 +1267,12 @@ impl Shared {
                 tracing::info!("PC renderer: {}: there after {tries} refusals (number {all} of those that came)", recipe.programs);
             }
         }
-        made.finish(result);
+        let set = result.as_ref().is_ok_and(|state| self.set_once(state));
+        made.finish_as(result, set);
         // (The draw has it by now: this may write a file.)
-        work.into_iter().for_each(super::finished::loaded);
+        if let Some((name, work)) = work {
+            super::finished::loaded(name, work);
+        }
     }
 }
 
@@ -1499,6 +1570,8 @@ struct Recipe {
     rectangles: Rectangles,
     /// As the card takes it ([`Shared::state_of`]). None for a compute program.
     graphics: Option<Graphics>,
+    /// The list sets its depth bias.
+    listed: bool,
     /// A name for the description and the root signature; with those of the codes it is what the pipeline is kept under.
     name: Name,
     /// What is compiled in one run is of use in the next ([`sampler_places`]).
@@ -1506,8 +1579,8 @@ struct Recipe {
 }
 
 impl Recipe {
-    /// The pipeline, and whether the driver had made it before and only had to be given that back.
-    fn make(&self, device: &ID3D12Device2, pack: &Pack, compiled: Option<&Compiled>, broken: Option<&Broken>, leave_out: &leave_out::LeaveOut) -> Result<(ID3D12PipelineState, bool), String> {
+    /// The pipeline; and if the driver had made it before and only had to be given that back, the name that was kept under.
+    fn make(&self, device: &ID3D12Device2, pack: &Pack, compiled: Option<&Compiled>, broken: Option<&Broken>, leave_out: &leave_out::LeaveOut) -> Result<(ID3D12PipelineState, Option<Name>), String> {
         let make = |retry: &Cell<bool>| {
             if self.is_unwanted(leave_out) {
                 return Err("a program is on the renderer's leave-out list".into());
@@ -1519,10 +1592,10 @@ impl Recipe {
             if self.lasting && broken.is_some_and(|b| b.has(name)) {
                 return Err(format!("this driver's compiler crashes on it, so it is left out ({name:032x})"));
             }
-            let Some(compiled) = compiled.filter(|_| self.lasting) else { return Ok((self.make_of(device, &first, pixel.as_deref(), None)?, false)) };
+            let Some(compiled) = compiled.filter(|_| self.lasting) else { return Ok((self.make_of(device, &first, pixel.as_deref(), None)?, None)) };
             if let Some(blob) = compiled.get(name) {
                 if let Ok(state) = self.make_of(device, &first, pixel.as_deref(), Some(&blob)) {
-                    return Ok((state, true));
+                    return Ok((state, Some(name)));
                 }
                 compiled.refused();
             }
@@ -1533,7 +1606,7 @@ impl Recipe {
                 let passes = filling::found_none(why, began) || is && may_pass(why, began.elapsed());
                 retry.set(self.refused(device, pack, broken, name, passes));
             }
-            made.map(|state| (state, false))
+            made.map(|state| (state, None))
         };
         try_forms(make).map_err(|why| self.wrong(pack, &why))
     }
@@ -1759,6 +1832,9 @@ impl Recipe {
             stream.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, g.targets);
             stream.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, g.depth_format);
             stream.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, g.samples);
+            if self.listed {
+                stream.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS, D3D12_PIPELINE_STATE_FLAG_DYNAMIC_DEPTH_BIAS);
+            }
         }
         let desc = D3D12_PIPELINE_STATE_STREAM_DESC { SizeInBytes: size_of_val(&stream.0[..]), pPipelineStateSubobjectStream: stream.0.as_mut_ptr().cast() };
         // (Whole parts in the layout the call asks for; what they point at, code, names, elements and the root signature, lives on until after it.)
@@ -1912,6 +1988,13 @@ fn with_masks_held(engine: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -
 /// Everything a pipeline is made of, in bytes: the same bytes are the same pipeline. The structures are taken apart without a rest, so
 /// that a field added to one of them is missed here by the compiler and not by the game.
 pub(super) fn key(p: &Pipeline, quad: bool) -> Vec<u8> {
+    key_of(p, quad, false)
+}
+
+/// `listed`: the key of all that differ in their depth bias alone ([`list_bias`]), which is no other pipeline's.
+fn key_of(p: &Pipeline, quad: bool, listed: bool) -> Vec<u8> {
+    /// Beside the number of forced samples, which is 16 at the most.
+    const LISTED: u32 = 1 << 31;
     let mut out = Vec::with_capacity(1024);
     let Pipeline { compute, mesh, vertex, pixel, graphics } = p;
     out.push(u8::from(quad));
@@ -1943,9 +2026,9 @@ pub(super) fn key(p: &Pipeline, quad: bool) -> Vec<u8> {
         AntialiasedLineEnable,
         ForcedSampleCount,
         ConservativeRaster,
-    } = *rasterizer;
+    } = if listed { list_bias::without(*rasterizer) } else { *rasterizer };
     w(&[FillMode.0, CullMode.0, FrontCounterClockwise.0, DepthBias, DepthClipEnable.0, MultisampleEnable.0, AntialiasedLineEnable.0, ConservativeRaster.0].map(|v| v as u32));
-    w(&[DepthBiasClamp.to_bits(), SlopeScaledDepthBias.to_bits(), ForcedSampleCount]);
+    w(&[DepthBiasClamp.to_bits(), SlopeScaledDepthBias.to_bits(), if listed { ForcedSampleCount | LISTED } else { ForcedSampleCount }]);
     let D3D12_DEPTH_STENCIL_DESC1 { DepthEnable, DepthWriteMask, DepthFunc, StencilEnable, StencilReadMask, StencilWriteMask, FrontFace, BackFace, DepthBoundsTestEnable } = *depth;
     w(&[DepthEnable.0, DepthWriteMask.0, DepthFunc.0, StencilEnable.0, i32::from(StencilReadMask), i32::from(StencilWriteMask), DepthBoundsTestEnable.0].map(|v| v as u32));
     for face in [FrontFace, BackFace] {
@@ -2564,8 +2647,8 @@ pub(crate) mod tests {
         let [a, b, c] = [7, 8, 9].map(|hash| Pipeline { compute: Some(hash), mesh: None, vertex: None, pixel: None, graphics: None });
         let asked = [pipelines.prepare(&a, false), pipelines.prepare(&b, false), pipelines.prepare_next(&c, false)];
         assert!(asked.iter().all(|m| m.failed().is_none()), "{:?}", asked[0].failed());
-        let order: Vec<_> = lock(&pipelines.shared.queues).ahead.iter().map(|m| m.name).collect();
-        assert_eq!(order, [2, 0, 1].map(|i| asked[i].name));
+        let order: Vec<_> = lock(&pipelines.shared.queues).ahead.iter().map(|m| m.said).collect();
+        assert_eq!(order, [2, 0, 1].map(|i| asked[i].said));
         // A draw's own goes before all of them.
         pipelines.get(&b, false);
         assert!(pipelines.shared.next().is_some_and(|(made, ahead)| Arc::ptr_eq(&made, &asked[1]) && !ahead));
@@ -2656,11 +2739,11 @@ pub(crate) mod tests {
         assert_eq!((there(), going()), (vec![0, 1, 0, 1, 1, 0], 3));
         turns(5, false);
         assert_eq!((there(), going(), pipelines.stats().gone), (vec![0, 1, 0, 1, 1, 0], 3, 3));
-        let (mut lately, mut want) = (pipelines.wanted_since(2), [all[1].name, all[4].name]);
+        let (mut lately, mut want) = (pipelines.wanted_since(2), [all[1].said, all[4].said]);
         lately.sort_unstable();
         want.sort_unstable();
         assert_eq!(lately, want);
-        assert_eq!((pipelines.wanted_since(1).len(), pipelines.wanted_since(1).last()), (3, Some(&all[3].name)));
+        assert_eq!((pipelines.wanted_since(1).len(), pipelines.wanted_since(1).last()), (3, Some(&all[3].said)));
         // They are the driver's again as soon as the card is through with the lists of that time.
         turns(1, true);
         assert_eq!(going(), 0);
@@ -2713,8 +2796,6 @@ pub(crate) mod tests {
     }
 
     thread_local! {
-        /// So long the driver takes to set a program, on this thread ([`Made::set`]).
-        pub(super) static TAKES_TO_SET: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
         /// What is free of the PC's memory and of what can be promised, for this thread ([`Pipelines::most_now`]).
         pub(super) static FREE: std::cell::Cell<Option<[u64; 2]>> = const { std::cell::Cell::new(None) };
         /// For this thread no time is short enough for the driver to give up ([`TOO_LONG`]).
@@ -2783,6 +2864,60 @@ pub(crate) mod tests {
         assert_eq!(how.recv().unwrap(), (false, true));
         let s = pipelines.stats();
         assert_eq!((s.made, s.gone, s.waiting, going()), (2, 1, 0, 1));
+    }
+
+    /// What is drawn with lately is set beside the frame, in a list nobody runs, while others set the same: never one that no list has had yet.
+    #[test]
+    fn those_in_use_are_set_beside_the_lists_that_have_them() {
+        let (Some(gpu), Some(pack)) = (crate::render::testgpu::Gpu::get(), small_pack("in-use")) else { return };
+        let pipelines = Pipelines::new(&gpu.device, pack, 2).unwrap();
+        let with_mask = |sample_mask| described(V_TRIANGLE, None, Graphics { sample_mask, ..depth_alone() });
+        let all: Vec<_> = (1..=24).map(|n| pipelines.prepare(&with_mask(n), false)).collect();
+        assert!(all.iter().all(|m| m.wait(Duration::from_secs(20)).is_some()));
+        let sets = |of: &[Arc<Made>]| {
+            gpu.run(|list| {
+                of.iter().for_each(|m| {
+                    assert!(pipelines.want(m) && m.set(list));
+                });
+            });
+        };
+        let turned = |n: u32| {
+            // SAFETY: what has them is through.
+            (0..n).for_each(|_| _ = unsafe { pipelines.turn(&|_| true) });
+        };
+        assert!(all.iter().all(|m| m.there().unwrap().used.get().is_some()), "whoever made one has set it");
+        turned(2);
+        assert!(pipelines.in_use().is_empty(), "nobody drew with one yet");
+        // (One that only draws have set, and one that nobody has.)
+        for n in [40, 41] {
+            let made = pipelines.prepare(&with_mask(n), false);
+            assert!(made.wait(Duration::from_secs(20)).is_some() && pipelines.want(&made));
+            let state = made.state().unwrap().clone();
+            // SAFETY: nobody else has it.
+            drop(unsafe { Box::from_raw(made.state.swap(std::ptr::null_mut(), Ordering::SeqCst)) });
+            made.finish(Ok(state));
+            assert!(made.there().unwrap().used.get().is_none());
+            if n == 40 {
+                gpu.run(|list| assert!(made.set(list)));
+            }
+        }
+        assert_eq!(pipelines.in_use().len(), 1);
+        turned(2);
+        sets(&all[..16]);
+        let states = pipelines.in_use();
+        assert_eq!(states.len(), 16);
+        // (By a turn each: those set again stay in use, the others do not.)
+        turned(1);
+        sets(&all[..4]);
+        turned(1);
+        let mine = |m: &Arc<Made>| m.state().unwrap().as_raw() as usize;
+        let mut now: Vec<_> = pipelines.in_use().iter().map(|s| s.as_raw() as usize).collect();
+        let mut wants: Vec<_> = all[..4].iter().map(mine).collect();
+        now.sort_unstable();
+        wants.sort_unstable();
+        assert_eq!(now, wants);
+        let rounds = super::super::taken_in::rounds(&gpu.device, &states, 200, || sets(&all[..16]));
+        println!("a pipeline set again that nothing is new of: {:.0} ns", rounds.as_nanos() as f64 / (200.0 * 16.0));
     }
 
     /// Draws on several threads want pipelines while others go: none is left out, and none has a state that is gone.
@@ -2955,25 +3090,6 @@ pub(crate) mod tests {
         drop(idle);
         assert_eq!(never.failed(), Some("given up: the renderer ends"));
         assert!(never.wait(Duration::from_secs(20)).is_none());
-    }
-
-    /// The driver may compile a program anew as it is set, or another thread has it do so: a long frame's line counts both.
-    #[test]
-    fn a_long_frame_hears_of_programs_that_are_slow_to_set() {
-        let (Some(device), Some(pack)) = (device(), small_pack("slow to set")) else { return };
-        let pipelines = Pipelines::new(&device, pack, 1).unwrap();
-        let (made, card) = (pipelines.get(&described(V_TRIANGLE, None, depth_alone()), false), Card::new(device));
-        assert!(made.wait(Duration::from_secs(20)).is_some());
-        // SAFETY: a list of ours that never runs.
-        unsafe { card.list.Reset(&card.allocator, None).unwrap() };
-        // (A clock that goes on by a millisecond at the most is off by as much for each.)
-        TAKES_TO_SET.set(Duration::from_millis(4));
-        let line = crate::engine::round::tests::noted_in(|| assert!([(); 3].iter().all(|()| made.set(&card.list))));
-        TAKES_TO_SET.set(Duration::ZERO);
-        let took = line.strip_prefix("; in it 3 slow settings of programs ").and_then(|rest| rest.split(" ms").next()?.parse::<f64>().ok());
-        assert!(took.is_some_and(|ms| ms >= 9.0), "{line}");
-        // SAFETY: as above.
-        unsafe { card.list.Close().unwrap() };
     }
 
     /// Pipelines with this program are refused so many times first, with this error. (Whoever sets it has [`ONE_REFUSES`].)
