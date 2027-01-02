@@ -3,6 +3,7 @@ import type {
   ModAnswer,
   ModClash,
   ModKind,
+  ModOffer,
   ModSheet,
   ModStatus,
   ModTexts,
@@ -150,6 +151,30 @@ export function sampleMods(): ModsReport {
     settings: ['SampleHook.dll', 'sample_lights/mod.json', 'MyOwnMod.asi'],
   }
 }
+
+/** What a source the player added offers in the mock. */
+export const sampleOffers = (): ModOffer[] => [
+  {
+    id: 'camp',
+    title: 'Beach camp',
+    author: 'Someone',
+    version: '1.1.0',
+    date: '2026-12-20',
+    summary: 'Put up a tent anywhere on the coast.',
+    page: 'example.com/camp',
+    file: { name: 'camp.zip', size: 18_685, sha256: 'a'.repeat(64) },
+  },
+  {
+    id: 'drive',
+    title: 'Night drive',
+    author: '',
+    version: '',
+    date: '',
+    summary: '',
+    page: 'example.com/drive',
+    file: null,
+  },
+]
 
 /** The settings the mock's mods have. */
 export const sampleSheet = (): ModSheet => ({

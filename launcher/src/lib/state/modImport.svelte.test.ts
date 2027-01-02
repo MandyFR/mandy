@@ -39,6 +39,19 @@ function setup(answer: ModAnswer = { kind: 'ready', look }, blocked: ModImportDe
   return { store, lookAtMod, mods, dialogs, mandy, notify }
 }
 
+/** Told when the file is no longer needed, after any answer. */
+test('whoever gave the file hears when it is done with', async () => {
+  for (const answer of ['no', 'yes'] as const) {
+    const done = vi.fn()
+    const s = setup()
+    await s.store.look(['C:/a.zip'], done)
+    expect(done).not.toHaveBeenCalled()
+    if (answer === 'no') s.store.close()
+    else await s.store.import()
+    expect(done, answer).toHaveBeenCalledOnce()
+  }
+})
+
 beforeEach(() => i18n.setLang('en'))
 
 describe('a mod brought from elsewhere', () => {

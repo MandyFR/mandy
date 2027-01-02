@@ -14,9 +14,11 @@ import type {
   ModAnswer,
   ModProfileAction,
   ModChanges,
+  ModOffer,
   ModRelease,
   ModSetting,
   ModSheet,
+  ModSource,
   ModsOutcome,
   ModsReport,
   MyReport,
@@ -115,6 +117,13 @@ export const COMMAND_NAMES: readonly string[] = [
   'playtime_seconds',
   'reset_playtime',
   'switch_mods',
+  'mod_sources',
+  'add_mod_source',
+  'remove_mod_source',
+  'mod_source_offers',
+  'fetch_source_mod',
+  'forget_source_mod',
+  'open_source_mod_page',
   'save_mod_order',
   'back_to_good_mods',
   'mods_failure_seen',
@@ -226,6 +235,18 @@ export interface Commands {
   resetPlaytime(): Promise<void>
   /** Turns mods of the folder on or off, all of them or none. */
   switchMods(leonidaExe: string, files: string[], on: boolean): Promise<ModsOutcome>
+  /** The sources of mods the player added; nobody is asked. */
+  modSources(): Promise<ModSource[]>
+  /** Adds the source at the address the player typed, once it was read; gives its address in the list. */
+  addModSource(address: string): Promise<string>
+  removeModSource(url: string): Promise<ModSource[]>
+  /** What a source offers; `again`: asked anew, not as it was read last. */
+  modSourceOffers(url: string, again: boolean): Promise<ModOffer[]>
+  /** Downloads the file of a mod a source offers, for `lookAtMod`; gives where it is. */
+  fetchSourceMod(url: string, id: string): Promise<string>
+  /** That file is not needed any more. */
+  forgetSourceMod(): Promise<void>
+  openSourceModPage(url: string, id: string): Promise<void>
   /** Makes `names` the order the game loads the mods folder's files in; null: by name again. */
   saveModOrder(leonidaExe: string, names: string[] | null): Promise<ModsOutcome>
   /** Turns on the mods of the last game that ended well, and the others off. */
@@ -367,6 +388,13 @@ export function createCommands(invoke: InvokeFn): Commands {
     playtimeSeconds: () => call('playtime_seconds'),
     resetPlaytime: () => call('reset_playtime'),
     switchMods: (leonidaExe, files, on) => call('switch_mods', { leonidaExe, files, on }),
+    modSources: () => call('mod_sources'),
+    addModSource: (address) => call('add_mod_source', { address }),
+    removeModSource: (url) => call('remove_mod_source', { url }),
+    modSourceOffers: (url, again) => call('mod_source_offers', { url, again }),
+    fetchSourceMod: (url, id) => call('fetch_source_mod', { url, id }),
+    forgetSourceMod: () => call('forget_source_mod'),
+    openSourceModPage: (url, id) => call('open_source_mod_page', { url, id }),
     saveModOrder: (leonidaExe, names) => call('save_mod_order', { leonidaExe, names }),
     backToGoodMods: (leonidaExe) => call('back_to_good_mods', { leonidaExe }),
     modsFailureSeen: (leonidaExe) => call('mods_failure_seen', { leonidaExe }),

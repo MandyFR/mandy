@@ -964,6 +964,61 @@ async fn switch_mods(state: State<'_, Launcher>, leonida_exe: PathBuf, files: Ve
     .map_err(|error| error.to_string())?
 }
 
+/// The sources of mods the player added (`mods/sources`): the list alone, nobody is asked.
+#[tauri::command]
+fn mod_sources(state: State<'_, Launcher>) -> Reply<Vec<mods::sources::Source>> {
+    reply(mods::sources::list(&state.base))
+}
+
+/// Adds the source at the address the player typed, once it was read: its address as it is in the list.
+#[tauri::command]
+async fn add_mod_source(state: State<'_, Launcher>, address: String) -> Reply<String> {
+    let base = state.base.clone();
+    async_runtime::spawn_blocking(move || reply(mods::sources::add(&base, &address))).await.map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+fn remove_mod_source(state: State<'_, Launcher>, url: String) -> Reply<Vec<mods::sources::Source>> {
+    reply(mods::sources::remove(&state.base, &url))
+}
+
+/// What a source of the list offers; `again`: asked anew, not as it was read last.
+#[tauri::command]
+async fn mod_source_offers(state: State<'_, Launcher>, url: String, again: bool) -> Reply<Vec<mods::sources::Offer>> {
+    let base = state.base.clone();
+    async_runtime::spawn_blocking(move || reply(mods::sources::offers(&base, &url, again))).await.map_err(|error| error.to_string())?
+}
+
+/// Downloads the file of a mod a source offers, for [`look_at_mod`]: nothing of the mods folder changes.
+#[tauri::command]
+async fn fetch_source_mod(app: AppHandle, state: State<'_, Launcher>, url: String, id: String) -> Reply<PathBuf> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || {
+        use tauri::Emitter;
+        let mut shown = |bytes, total| {
+            let _ = app.emit("mod-progress", ModProgress { id: id.clone(), bytes, total });
+        };
+        reply((|| {
+            let _operation = state.operations.try_lock().map_err(|_| anyhow::anyhow!("An installation is already in progress"))?;
+            mods::sources::fetch(&state.base, &url, &id, &mut shown)
+        })())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// Takes away the file [`fetch_source_mod`] downloaded.
+#[tauri::command]
+fn forget_source_mod(state: State<'_, Launcher>) {
+    mods::sources::tidy(&state.base);
+}
+
+/// Opens the page of a mod a source offers, as the source named it (no other address is accepted).
+#[tauri::command]
+fn open_source_mod_page(url: String, id: String) -> Reply<()> {
+    reply(mods::sources::page(&url, &id).and_then(|page| open_in_browser(&page)))
+}
+
 /// Makes `names` the order the game loads the mods folder's files in; `None`: by name again (`mods/order.rs`).
 #[tauri::command]
 async fn save_mod_order(state: State<'_, Launcher>, leonida_exe: PathBuf, names: Option<Vec<String>>) -> Reply<mods::Outcome> {
@@ -1941,6 +1996,7 @@ fn main() {
                 dirs.iter().for_each(|dir| native_engine::settle(dir, &|line| updater::log_line(&base, line)));
             }
             live_count::catch_up(&base);
+            mods::sources::tidy(&base);
             let webview_data = base.join("webview");
             fs::create_dir_all(&webview_data)?;
             app.manage(Launcher {
@@ -2078,6 +2134,13 @@ fn main() {
             playtime_seconds,
             reset_playtime,
             switch_mods,
+            mod_sources,
+            add_mod_source,
+            remove_mod_source,
+            mod_source_offers,
+            fetch_source_mod,
+            forget_source_mod,
+            open_source_mod_page,
             save_mod_order,
             back_to_good_mods,
             mods_failure_seen,

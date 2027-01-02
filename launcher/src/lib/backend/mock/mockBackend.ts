@@ -11,6 +11,7 @@ import type {
   ModLook,
   ModProgress,
   ModSetting,
+  ModSource,
   ModStatus,
   ModsReport,
   Package,
@@ -21,7 +22,7 @@ import type {
   UpdateProgress,
 } from '../types'
 import type { WindowControls } from '../window'
-import { catalogueMods, lookAt, sampleMods, sampleSheet, settle } from './mods'
+import { catalogueMods, lookAt, sampleMods, sampleOffers, sampleSheet, settle } from './mods'
 import { isScenarioName, scenarios, type ScenarioName, type StatusStep } from './scenarios'
 
 /**
@@ -180,6 +181,7 @@ export function createMockBackend(name: ScenarioName, options: MockOptions = {})
     mods = { ...next, history: { ...next.history, undo: { what, name }, versions, bytes: 3_145_728 } }
   }
   let sheet = sampleSheet()
+  let sources: ModSource[] = []
   const nameOf = (file: string): string =>
     [...mods.mods, ...mods.imported].find((mod) => mod.files.includes(file))?.name ?? file
   // 14 h 32 min.
@@ -416,6 +418,20 @@ export function createMockBackend(name: ScenarioName, options: MockOptions = {})
       noted(on ? 'on' : 'off', nameOf(files[0]!), next)
       return Promise.resolve({ report: mods, kept: [] })
     },
+    modSources: () => Promise.resolve(sources),
+    addModSource: (url) => {
+      if (/refused/.test(url)) return Promise.reject(new Error('[source-nothing] No list of mods (sample)'))
+      sources = [...sources.filter((one) => one.url !== url), { url, name: 'Sample source' }]
+      return Promise.resolve(url)
+    },
+    removeModSource: (url) => {
+      sources = sources.filter((one) => one.url !== url)
+      return Promise.resolve(sources)
+    },
+    modSourceOffers: () => Promise.resolve(sampleOffers()),
+    fetchSourceMod: (_url, id) => Promise.resolve(`C:\\Example\\${id}.zip`),
+    forgetSourceMod: () => Promise.resolve(),
+    openSourceModPage: () => Promise.resolve(),
     saveModOrder: (_exe, names) => {
       const place = (row: { name: string }): number => names?.indexOf(row.name) ?? 0
       const rows = [...mods.order.rows].sort((a, b) => (names ? place(a) - place(b) : a.name < b.name ? -1 : 1))

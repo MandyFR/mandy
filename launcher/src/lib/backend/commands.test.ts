@@ -211,6 +211,38 @@ const rows: Row[] = [
     command: 'switch_mods',
     args: { leonidaExe: 'exe', files: ['a.dll'], on: false },
   },
+  { method: 'modSources', run: (c) => c.modSources(), command: 'mod_sources', args: undefined },
+  {
+    method: 'addModSource',
+    run: (c) => c.addModSource('example.com'),
+    command: 'add_mod_source',
+    args: { address: 'example.com' },
+  },
+  {
+    method: 'removeModSource',
+    run: (c) => c.removeModSource('u'),
+    command: 'remove_mod_source',
+    args: { url: 'u' },
+  },
+  {
+    method: 'modSourceOffers',
+    run: (c) => c.modSourceOffers('u', true),
+    command: 'mod_source_offers',
+    args: { url: 'u', again: true },
+  },
+  {
+    method: 'fetchSourceMod',
+    run: (c) => c.fetchSourceMod('u', 'a'),
+    command: 'fetch_source_mod',
+    args: { url: 'u', id: 'a' },
+  },
+  { method: 'forgetSourceMod', run: (c) => c.forgetSourceMod(), command: 'forget_source_mod', args: undefined },
+  {
+    method: 'openSourceModPage',
+    run: (c) => c.openSourceModPage('u', 'a'),
+    command: 'open_source_mod_page',
+    args: { url: 'u', id: 'a' },
+  },
   {
     method: 'saveModOrder',
     run: (c) => c.saveModOrder('exe', ['b.dll', 'a.dll']),
@@ -412,7 +444,7 @@ describe('commands', () => {
   test('the table covers every command exactly once', () => {
     expect(rows.map((r) => r.command).sort()).toEqual([...COMMAND_NAMES].sort())
     expect(new Set(rows.map((r) => r.method)).size).toBe(rows.length)
-    expect(COMMAND_NAMES).toHaveLength(89)
+    expect(COMMAND_NAMES).toHaveLength(96)
   })
 
   test.each(rows)('$method sends $command with the exact arguments', async (row) => {

@@ -29,6 +29,7 @@ pub mod order;
 pub mod profiles;
 pub mod recovery;
 pub mod releases;
+pub mod sources;
 pub mod switch;
 
 use std::{

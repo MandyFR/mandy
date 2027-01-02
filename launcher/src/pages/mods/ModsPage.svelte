@@ -32,6 +32,7 @@
   import ProfilesCard from './ProfilesCard.svelte'
   import RecoveryCard from './RecoveryCard.svelte'
   import SettingsToggle from './SettingsToggle.svelte'
+  import SourcesCard from './SourcesCard.svelte'
   import VersionsCard from './VersionsCard.svelte'
 
   const { mods, modImport, motion, settings } = useStores()
@@ -492,6 +493,7 @@
     {#if section === 'recovery' && !searching}<RecoveryCard />{/if}
     {#if section === 'order' && !searching}<OrderCard />{/if}
     {#if nothing}<p class="empty" role="status">{nothing}</p>{/if}
+    {#if section === 'browse' && !searching}<SourcesCard />{/if}
     {#if section === 'updates' && !searching}<VersionsCard />{/if}
   </div>
 

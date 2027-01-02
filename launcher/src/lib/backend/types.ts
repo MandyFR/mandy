@@ -577,6 +577,26 @@ export interface ModLook {
   digest: string
 }
 
+/** A source of mods the player added (mods/sources). */
+export interface ModSource {
+  url: string
+  name: string
+}
+
+/** A mod a source offers; nobody of the project checked it. */
+export interface ModOffer {
+  id: string
+  title: string
+  author: string
+  version: string
+  /** `2026-12-20`; empty when it is not said. */
+  date: string
+  summary: string
+  page: string | null
+  /** What the launcher can download; without it there is only the page. */
+  file: { name: string; size: number | null; sha256: string | null } | null
+}
+
 /** What an update or a repair does to the files of the mods folder (mods.rs `Changes`). */
 export interface ModChanges {
   added: string[]
