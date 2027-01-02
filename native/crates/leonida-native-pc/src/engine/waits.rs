@@ -457,9 +457,9 @@ pub(super) unsafe fn install(base: usize) -> Result<(), String> {
         // SAFETY: as above.
         unsafe { leonida_native_loader::call_site(base + call.0, &call.1, ours) }.map_err(|e| format!("the engine: a wait at +{:#x}: {e}", call.0))?;
     }
-    if rounds {
-        // SAFETY: as above.
-        super::round::hooked(if counts { Ok(()) } else { unsafe { both_ends_of_a_round(base) } });
+    // (Else they come last of all: [`finish`].)
+    if rounds && counts {
+        super::round::hooked(Ok(()));
     }
     if counts {
         std::thread::Builder::new().name("pc-waits".into()).spawn(watch).map_err(|e| format!("the engine: its waits: {e}"))?;
@@ -471,6 +471,19 @@ pub(super) unsafe fn install(base: usize) -> Result<(), String> {
         if places { "remembered" } else { "not remembered" }
     );
     Ok(())
+}
+
+/// The two calls of a round, behind all repairs of the engine's code. One of those (`LEONIDA_RESET_ORDER`) knows its place by the whole function, and the call for
+/// the frame's list lies in it: a byte of ours there, and it is left out. What it changes lies elsewhere in the function. (With [`COUNTS`] both calls are ours since
+/// [`install`], and it is left out.)
+///
+/// # Safety
+/// As [`super::finish`].
+pub(super) unsafe fn finish(base: usize) {
+    if super::round::wanted() && STATE.get().is_some_and(|s| !s.counts) {
+        // SAFETY: by contract.
+        super::round::hooked(unsafe { both_ends_of_a_round(base) });
+    }
 }
 
 /// The render thread's waits for the frame's list and for the main thread go through ours ([`super::round`]): both, or none where the code is not what we know.
@@ -489,6 +502,29 @@ unsafe fn both_ends_of_a_round(base: usize) -> Result<(), String> {
         unsafe { leonida_native_loader::call_site(base + at, &known, ours) }.map_err(|e| format!("+{at:#x}: {e}"))?;
     }
     Ok(())
+}
+
+/// Makes the two calls in the program at `base`, with a function of the test's in place of the engine's: whether both lead there, and both times are measured.
+#[cfg(test)]
+pub(crate) fn a_round_is_measured(base: usize) -> bool {
+    static CALLED: AtomicU32 = AtomicU32::new(0);
+    extern "system" fn engines(of: usize) {
+        CALLED.fetch_add(of as u32, Relaxed);
+        std::thread::sleep(Duration::from_millis(3));
+    }
+    // mov rax, [engines]; jmp rax
+    let mut code = [0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xE0];
+    code[2..10].copy_from_slice(&(engines as *const () as usize).to_le_bytes());
+    const { assert!(LIST.2 == MAIN.2) };
+    // SAFETY (all three): the program is memory of the test's that may be written and run, and both calls are of five bytes.
+    unsafe { ((base + LIST.2) as *mut [u8; 12]).write_unaligned(code) };
+    for at in [LIST.0, MAIN.0].map(|at| base + at) {
+        let call = unsafe { (at as *const [u8; 5]).read_unaligned() };
+        let to = (at + 5).wrapping_add_signed(i32::from_le_bytes(call[1..].try_into().unwrap()) as isize);
+        unsafe { std::mem::transmute::<usize, extern "system" fn(usize)>(to)(7) };
+    }
+    assert_eq!(CALLED.load(Relaxed), 14, "the engine's function, once for each");
+    super::round::tests::waited_here().iter().all(|&took| took > 2.0)
 }
 
 /// The thread that looks.

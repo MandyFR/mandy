@@ -140,11 +140,14 @@ pub(crate) fn thread_block() -> usize {
     }
 }
 
-/// What comes last, because it compares all the code it does the work of, and what others put in there counts ([`ray_gather`]).
+/// What comes last: two calls in code that a repair compares as a whole ([`waits::finish`]); and behind those what compares all the code it does the work of, as
+/// what others put in there counts ([`ray_gather`]).
 ///
 /// # Safety
 /// As [`install`], with all other changes in place.
 pub unsafe fn finish(base: usize) {
+    // SAFETY: by contract.
+    unsafe { waits::finish(base) };
     if crate::title::BUILD == image::BUILD && crate::render::finds_with_rays() {
         ray_gather::install(base);
     }

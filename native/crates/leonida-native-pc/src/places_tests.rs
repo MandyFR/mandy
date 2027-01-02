@@ -7,7 +7,7 @@ use tracing::span::{Attributes, Id, Record};
 use tracing::{Event, Level, Metadata, Subscriber};
 use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc};
 
-use crate::{engine, render, title};
+use crate::{engine, render, scale, settings, title};
 
 /// What was said while it was the log.
 static SAID: Mutex<Vec<(Level, String)>> = Mutex::new(Vec::new());
@@ -85,38 +85,62 @@ fn mapped(file: &[u8]) -> (usize, usize) {
     (base, size)
 }
 
-#[test]
-fn the_usual_engines_fixes_find_their_places_behind_this_engines() {
+/// The program of the player's file, for a test that has a process of its own: each change can be made once in a process, and other tests make some of them.
+/// None: there is no such file, or that process said all is well.
+fn alone() -> Option<usize> {
     let Some(file) = std::env::var_os("LEONIDA_GAME_DIR").and_then(|dir| std::fs::read(std::path::Path::new(&dir).join(title::PROGRAM)).ok()) else {
         println!("SKIP: LEONIDA_GAME_DIR has no {}", title::PROGRAM);
-        return;
+        return None;
     };
     assert_eq!(blake3::hash(&file).to_hex().as_str(), title::BUILD);
-    // (Each change can be made once in a process, and other tests make some of them.)
     const ALONE: &str = "LEONIDA_NATIVE_TEST_ALONE";
     if std::env::var_os(ALONE).is_none() {
         let name = std::thread::current().name().unwrap().to_owned();
         let ran = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", &name, "--nocapture"]).env(ALONE, "1").output().unwrap();
         let said = String::from_utf8_lossy(&ran.stdout);
         assert!(ran.status.success() && said.contains("1 passed"), "{said}{}", String::from_utf8_lossy(&ran.stderr));
-        return;
+        return None;
     }
-    let (base, _) = mapped(&file);
+    Some(mapped(&file).0)
+}
+
+/// Lays in the program at `base` what a start lays, in its order (`start.rs`): all but what needs a card, a window or a folder, which is what the renderer, the
+/// panels, the system and the input lay. What was said behind the engine's own changes. `early`: what comes last is laid with those.
+fn laid(base: usize, early: bool) -> Vec<(Level, String)> {
     let _log = tracing::subscriber::set_default(Log);
     let hooks = leonida_native_game::hooks::hooks(title::BUILD).unwrap();
     // SAFETY: the program of the build, mapped, of which nothing runs.
     unsafe {
         engine::threads::recording_threads(base);
+        scale::install(base).unwrap();
+        // (Kept: without a card.)
+        render::upscaler::install(base, hooks, true).unwrap();
         render::reflex::install(base, hooks);
+        leonida_native_sound::install(base, leonida_native_sound::Host { record: None }).unwrap();
+        leonida_native_usual::ahead(base);
         engine::install(base).unwrap();
+        if early {
+            engine::finish(base);
+        }
         // (With the calls that wake the recording threads late, as with more threads than the engine's five.)
         const LINE: &str = "the longest recording jobs go first, by the usual engine's rules; its recording threads are woken when all are queued";
         assert!(SAID.lock().unwrap().iter().any(|(_, line)| line.contains(LINE)), "{:#?}", SAID.lock().unwrap());
         SAID.lock().unwrap().clear();
+        settings::install(base).unwrap();
         let host = leonida_native_usual::Host { end: |_| {}, updates: render::reflex::sees_updates(), weather: leonida_native_usual::Weather::Ours, rays: false, without_rays: || {}, screen_peak: || None, peak_is_chosen: || Some(false) };
         leonida_native_usual::install(base, host);
+        if !early {
+            engine::finish(base);
+        }
     }
-    let said = SAID.lock().unwrap();
+    std::mem::take(&mut *SAID.lock().unwrap())
+}
+
+/// Nor is one of the repairs left out because something of ours lies in what it compares.
+#[test]
+fn the_usual_engines_fixes_find_their_places_behind_this_engines() {
+    let Some(base) = alone() else { return };
+    let said = laid(base, false);
     for (level, line) in said.iter() {
         println!("{level} {line}");
     }
@@ -125,10 +149,26 @@ fn the_usual_engines_fixes_find_their_places_behind_this_engines() {
     // (One that has no table for the build says nothing.)
     assert!(said.iter().any(|(_, line)| line.contains("an empty pool of jobs is no wait without end")));
     assert!(render::reflex::sees_updates());
+    // (Two calls of ours lie in and beside a function that one of them compares as a whole, and are laid behind it. Both do what they are there for.)
+    assert!(said.iter().any(|(_, line)| line.contains("a frame that is begun is not reset")));
+    // SAFETY: code of the program mapped above.
+    let begins = unsafe { ((base + 0x23C_F554) as *const [u8; 4]).read_unaligned() };
+    assert_eq!(begins, [0x84, 0xDB, 0x74, 0x3B], "begun: nothing more to ask");
+    assert!(engine::waits::a_round_is_measured(base));
     // And none of them stands where the renderer has its own.
     for (rva, code) in render::places_of_ours() {
         // SAFETY: code of the program mapped above.
         let is = unsafe { std::slice::from_raw_parts((base + rva) as *const u8, code.len()) };
         assert_eq!(is, code, "+{rva:#x}");
     }
+}
+
+/// Why those two calls come last: before the repairs they cost one of them.
+#[test]
+fn a_call_laid_too_early_leaves_a_repair_out() {
+    let Some(base) = alone() else { return };
+    let refused: Vec<_> = laid(base, true).into_iter().filter(|(level, _)| *level <= Level::WARN).collect();
+    let [(_, one)] = &refused[..] else { panic!("{refused:#?}") };
+    assert!(one.contains("+0x23cf4c0 is other code (LEONIDA_RESET_ORDER)"), "{one}");
+    assert!(engine::waits::a_round_is_measured(base));
 }

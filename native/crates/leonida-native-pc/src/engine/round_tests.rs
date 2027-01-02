@@ -20,6 +20,11 @@ fn rate_is_known() {
     });
 }
 
+/// How long this thread waited in its round so far for the main thread and for its list, in milliseconds.
+pub(crate) fn waited_here() -> [f64; 2] {
+    WAY.with(|way| [way.borrow().round.main, way.borrow().round.listed]).map(of)
+}
+
 /// Books for a test. (They stay, as everybody's do.)
 fn new_books() -> &'static Books {
     rate_is_known();
