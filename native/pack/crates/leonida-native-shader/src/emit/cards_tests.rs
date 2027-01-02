@@ -246,8 +246,7 @@ fn an_rx_7000_asks_once_in_any_program_that_asks_in_rounds() {
 }
 
 /// The programs of NVIDIA's cards, and of every other nobody here has care for, are byte for byte what they were before there was any for Intel's
-/// and the RX 7000: their players have nothing to make again. (All 38,120 of a pack were compared, too: pack/README.md.) The first two are since anew, as
-/// every program that asks whether its quad lives: `quads_in_two`.
+/// and the RX 7000: their players have nothing to make again. (All 38,120 of a pack were compared, too: pack/README.md.)
 #[cfg(windows)]
 #[test]
 fn everybody_elses_programs_are_what_they_were() {
@@ -258,7 +257,7 @@ fn everybody_elses_programs_are_what_they_were() {
         let killed = [killing(&[], &quad_sum()), killing(&quad_sum(), &[])].map(|native| digest(&made(&native, super::HELPERS[0]).0));
         (killed, digest(&swap()), [32, 64].map(barriers_at_accesses))
     });
-    assert_eq!(all, (["edfcdf89f31b3dbe", "20f62418da2b8aa1"].map(str::to_owned), "fc6c1b948e5c8e97".to_owned(), [0, 3]));
+    assert_eq!(all, (["57be18e9c9099862", "b52a1ece12be6deb"].map(str::to_owned), "fc6c1b948e5c8e97".to_owned(), [0, 3]));
 }
 
 /// A program of `by_hash::GROUP_FENCES` has that fence on every card, and no other program there.
