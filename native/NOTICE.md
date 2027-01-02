@@ -2103,6 +2103,11 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
   `engine/hand_over.rs` (`6c821b9a`), which comes from MochaMishu's LarpSandwich Native (GPL-3.0-or-later). The code put into the engine's is theirs; what it is compared with before, the switches and the
   tests on the player's own program are after ours.
 
+`crates/leonida-native-pc/src/engine/instance_blocks.rs`
+
+- After Xiaohu 4.2.1 (`ff46437`, GPL-3.0-or-later), its `engine/instance_batch.rs`: that a thread takes places by the block, and when it may not. Written anew, with tests on the
+  player's own program.
+
 `crates/leonida-native-pc/src/render/before_input.rs`, its tests in `render/pace.rs`, and `limited_elsewhere` and `held_already` in `render/reflex.rs`
 
 - From recompdev/tequila (`59c9a124`, by thefrizzynero, GPL-3.0-or-later): how ticks are moved by what pictures wait for their turn, and the simulated engine of the tests. It
