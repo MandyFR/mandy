@@ -1839,6 +1839,28 @@ thread near 100 % works all the time, and what waits for it cannot be faster. Fa
 The engine gives most of its threads no names. So they are called by what they were seen to do: `does jobs`, `records lists`, `ends frames`. A mod's is
 called by the file it began in (never its folder). No thread is stopped for it, and one of low priority asks: no frame waits.
 
+## New versions
+
+`render/taken_in.rs`. For minutes after pipelines were made NVIDIA's driver compiles their programs again behind the game, better fitted to how they are
+used. A new version counts from the next `SetPipelineState` on, and that call does the rest of the work, on the thread that makes it. In a drive on an RTX 4070
+Laptop with every such call timed, 353 on pipelines that had been set before took more than a millisecond within forty seconds, 914 ms together, the longest 10.9;
+the log stopped counting there. One recording job had twelve of them, 37.6 ms, in a frame of 57. Where nobody times the calls such a frame is unexplained.
+
+So while the driver's threads work, a thread of ours sets the pipelines drawn with in the last second or two, every few milliseconds, in a list the card never gets.
+It only takes those some list has had already. Two threads that meet the same new version are nothing new, for recording threads do all the time, and the second
+waits for the first. While the driver has one in hand for that thread, a recording thread that wants the same one waits for the rest of it, as it did for another recording thread before.
+
+The very first set of a new pipeline is such a call as well (147 in that drive, 305 ms). Whoever made the pipeline does it, before anybody else has it, with every
+card (`Shared::set_once`); two threads at the same first set have brought NVIDIA's driver down, which cannot happen then. Neither is done while lists are looked into:
+written down, timed, or kept by the runtime.
+
+`LEONIDA_NATIVE_RENDER_LEARN=enough` is no way around it. In two drives with every call timed 324 calls took 902 ms with that word and 343 took 883 without, and four
+drives without the timing had the same mean (32.7 and 32.9 ms a frame) with longer longest frames (161 and 120 ms against 71 and 79). The thread does not depend on it.
+
+The log says with the other lines what came of it, of calls over half a millisecond: `of new versions beside the frame <n>, <ms> in all, the longest <ms>; of new pipelines
+by who made them ...; by whoever drew ...`. The last is counted with the switch off, too, and is in a long frame's line as `long calls of the driver`. What it gains in play is not
+measured yet.
+
 ## Looking at it
 
 * Every `LEONIDA_NATIVE_RENDER_EVERY` frames (300) each part writes a line of counts. What was refused, and why, is in the first and the last line.
@@ -2134,6 +2156,7 @@ called by the file it began in (never its folder). No thread is stopped for it, 
 | `LEONIDA_NATIVE_FOG_FILTER=1` | the pattern in fog and smoke is evened out (`smooth/fog.rs`) |
 | `LEONIDA_NATIVE_PATH_TRACING=lite` or `full` | some of the light is traced by programs of ours, with Ray Reconstruction (`path_tracing`); `LEONIDA_NATIVE_PATH_TRACING_SPLIT=0.5` leaves the left half |
 | `LEONIDA_NATIVE_WATER_FILTER=1` | what water mirrors is gathered from its rays (`smooth/water.rs`) |
+| `LEONIDA_NATIVE_TAKEN_IN=0` | whoever draws does the work the driver leaves to who sets a pipeline, of a new one and of one it compiled anew, not its maker and a thread beside the frame (`taken_in.rs`, "New versions") |
 | `LEONIDA_NATIVE_RENDER_LEARN=0` | tells the driver every second that what it learnt about the programs is of no use any more, so that it compiles none again beside the game (`driver.rs`) |
 | `LEONIDA_NATIVE_RENDER_LEARN=enough`, `1` | `enough` tells it every ten seconds that it has learnt enough, which ends that work: so by itself while DLSS generates pictures, for NVIDIA's compiler can fail in it then and end the game. `1`: it is told nothing |
 | `LEONIDA_NATIVE_DRIVER_ASIDE=<0\|1>` | on by itself on Intel's cards, and with any card on a processor with four slow cores or more: what the driver compiles behind the game goes on on the slow cores, or on the last eighth of twelve or more of one kind, in Windows' efficiency mode (`driver_aside.rs`). RTX 4070 Laptop, 22 processors of two kinds, one run between two without it: 1, 0 and 6 frames over 50 ms in its three laps, against 6, 3, 13 and 13, 6, 28; as many frames a second |

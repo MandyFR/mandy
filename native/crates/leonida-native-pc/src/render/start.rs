@@ -283,6 +283,10 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
         thread("pc-pipelines".into(), Box::new(turns))?;
     }
     {
+        let (r, device) = (r.clone(), device.clone());
+        thread("pc-takes-in".into(), Box::new(move || super::taken_in::work(&device, &|| r.programs.pipelines.in_use())))?;
+    }
+    {
         let r = r.clone();
         let build = blake3::Hash::from_hex(crate::title::BUILD).ok();
         // SAFETY: the engine's own time of its last frame, eight bytes at an address of eight's multiple, there as long as the program is. It is only
