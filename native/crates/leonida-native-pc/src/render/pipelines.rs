@@ -633,6 +633,11 @@ impl Pipelines {
         Ok(Self { shared, threads, most: KEPT, spare: false })
     }
 
+    /// What they are made of.
+    pub(super) fn pack(&self) -> &Pack {
+        &self.shared.pack
+    }
+
     pub(super) fn leave_out(&self) -> Arc<leave_out::LeaveOut> {
         self.shared.leave_out.clone()
     }
@@ -645,9 +650,10 @@ impl Pipelines {
         self
     }
 
-    /// Those on this list are not made: they fail, and what draws with them is left out.
+    /// Those on this list are not made: they fail, and what draws with them is left out. Before the first program is asked for ([`Pack::goes_by`]).
     pub(super) fn without(self, broken: Option<Broken>) -> Self {
         if let Some(broken) = broken {
+            self.shared.pack.goes_by(&broken);
             let _ = self.shared.broken.set(broken);
         }
         self
@@ -1618,6 +1624,11 @@ impl Recipe {
         let leads_to_another = |b: &Broken| self.code_with(pack, |of| of == name || b.has(of)).is_ok_and(|(.., next, _)| next != name && !b.has(next));
         // SAFETY: a plain query. (A device that is gone refuses everything.)
         if let Some(broken) = broken.filter(|b| leads_to_another(b) && unsafe { device.GetDeviceRemovedReason() }.is_ok()) {
+            let first = &self.programs.first;
+            if first.stage == Stage::Compute && super::renewed::looks_up_triangles(first.hash) && pack.keeps_faces() {
+                // (Structures are built by then: what is kept beside them stays what it is until the next start, which knows the list: [`Pack::goes_by`].)
+                tracing::warn!("PC renderer: {:016x} is the pack's own until the next start, and finds no triangle where one word is kept of each: until then its reflections take no light from the picture", first.hash);
+            }
             if passes {
                 // (Unless it was listed just now, for taking more than a minute.)
                 if !broken.has(name) {
@@ -3385,6 +3396,51 @@ pub(crate) mod tests {
         let with_more = super::super::pack::tests::pack("own_in_more", &[]).with_more(&more);
         assert!(with_more.own(RENEWED, Stage::Compute, ours).is_some_and(|code| *code == *own));
         drop(with_more);
+        let _ = std::fs::remove_dir_all(&at);
+    }
+
+    /// Where this driver does not get through with one of ours that look triangles up, the pack's own runs in its place, and among words it finds no triangle. So from
+    /// the next start on the corners are kept for all six.
+    #[test]
+    fn where_one_that_looks_triangles_up_is_on_the_list_the_corners_are_kept() {
+        use super::super::bindings::tests::COMPUTE;
+        use super::super::compiled::{Compiled, card};
+        use super::super::renewed::faces::as_a_pack_has_them;
+        let Some(device) = device() else { return };
+        let six = as_a_pack_has_them();
+        let at = std::env::temp_dir().join(format!("leonida_native_pc_listed_{}", std::process::id()));
+        let empty = || {
+            let _ = std::fs::remove_dir_all(&at);
+            std::fs::create_dir_all(&at).unwrap();
+        };
+        let head = card(&device).expect("the card");
+        let start = || {
+            let rows: Vec<_> = six.iter().map(|(hash, code)| (*hash, 3, 0, Data::of(COMPUTE).written(), code.clone())).collect();
+            let kept = Compiled::open(&at, card(&device).expect("the card")).expect("the files");
+            Pipelines::with(&device, Arc::new(pack("listed", &rows)), 0, Some(kept)).unwrap().without(Some(Broken::open(&at, &head)))
+        };
+        let own = |pipelines: &Pipelines| six.iter().filter(|(hash, theirs)| *pipelines.pack().program(*hash, Stage::Compute).unwrap().code == theirs[..]).count();
+        for (hash, theirs) in &six {
+            empty();
+            let first = start();
+            let recipe = first.shared.recipe(&Pipeline { compute: Some(*hash), mesh: None, vertex: None, pixel: None, graphics: None }, false).unwrap().1;
+            let (code, _, name, _) = recipe.code(first.pack(), first.broken()).unwrap();
+            assert!(*code != theirs[..] && first.pack().keeps_faces(), "{hash:016x}: ours, and words");
+            assert!(recipe.refused(&first.shared.device, first.pack(), first.broken(), name, false), "{hash:016x}: the pack's own stands behind it");
+            // (Structures are built by then.)
+            assert!(first.pack().keeps_faces(), "{hash:016x}: what is kept stays as it is until this game ends");
+            drop((recipe, code, first));
+            let next = start();
+            assert_eq!((next.pack().keeps_faces(), own(&next)), (false, 6), "{hash:016x}: corners from the next start on, and the pack's own for all that read them");
+        }
+        // Others on the list say nothing of it, nor does a pair that has such a number for its pixel program.
+        empty();
+        let list = Broken::open(&at, &head);
+        list.add(1, "compute 0e90505eff274aa4");
+        list.add(2, &format!("mesh 0000000000000007 with pixel {:016x}", six[0].0));
+        let next = start();
+        assert_eq!((next.pack().keeps_faces(), own(&next)), (true, 0));
+        drop(next);
         let _ = std::fs::remove_dir_all(&at);
     }
 

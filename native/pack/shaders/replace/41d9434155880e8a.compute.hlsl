@@ -149,6 +149,7 @@
 
 #include "thirds.hlsli"
 #include "view_heap_layout.hlsli"
+#include "kept_normal.hlsli"
 
 static uint _591;
 
@@ -179,6 +180,9 @@ RWByteAddressBuffer rt_counts : register(u252, space1);
 // RT_NONE (no copy, or no such triangle in it).
 uint rt_triangle(uint copy, uint geometry, uint primitive)
 {
+#ifdef LEONIDA_NATIVE_ONE_WORD
+    return kept_at(rt_pool, copy, geometry, primitive);
+#else
     if (copy == RT_NONE)
         return RT_NONE;
     uint geometries = rt_pool.Load(copy);
@@ -188,6 +192,7 @@ uint rt_triangle(uint copy, uint geometry, uint primitive)
     if (primitive >= first.y - first.x)
         return RT_NONE;
     return copy + 4u * (geometries + 2u) + 36u * (first.x + primitive);
+#endif
 }
 // Adds the active lanes where `lanes` holds to counter `i`, once a wave.
 void rt_count(uint i, bool lanes)
@@ -2374,9 +2379,10 @@ void comp_main()
                                                     uint _9498 = asuint(_9495.x);
                                                     uint _9508 = min((_205 + _9498), NULL_SLOT);
                                                     uint _9513 = min((asuint(_9495.y) + (_9454 & 65535u)), 2147483584u) >> 2u;
-                                                    uint _9515 = (rt_pool.Load(rq1_tri + 12u));
-                                                    uint _9518 = (rt_pool.Load(rq1_tri + 16u));
-                                                    uint _9521 = (rt_pool.Load(rq1_tri + 20u));
+                                                    RT_CORNERS(rq1_tri)
+                                                    uint _9515 = (RT_CORNER(rq1_tri, 12u));
+                                                    uint _9518 = (RT_CORNER(rq1_tri, 16u));
+                                                    uint _9521 = (RT_CORNER(rq1_tri, 20u));
                                                     float3 _9523 = asfloat(uint3(_9515, _9518, _9521));
                                                     float _9524 = _9523.x;
                                                     float _9526 = _9523.y;
@@ -2387,9 +2393,9 @@ void comp_main()
                                                     uint _9547 = asuint(_9544.x);
                                                     uint _9557 = min((_205 + _9547), NULL_SLOT);
                                                     uint _9562 = min((asuint(_9544.y) + (_9463 & 65535u)), 2147483584u) >> 2u;
-                                                    uint _9564 = (rt_pool.Load(rq1_tri + 0u));
-                                                    uint _9567 = (rt_pool.Load(rq1_tri + 4u));
-                                                    uint _9570 = (rt_pool.Load(rq1_tri + 8u));
+                                                    uint _9564 = (RT_CORNER(rq1_tri, 0u));
+                                                    uint _9567 = (RT_CORNER(rq1_tri, 4u));
+                                                    uint _9570 = (RT_CORNER(rq1_tri, 8u));
                                                     float3 _9572 = asfloat(uint3(_9564, _9567, _9570));
                                                     float _9573 = _9572.x;
                                                     float _9575 = _9572.y;
@@ -2400,7 +2406,7 @@ void comp_main()
                                                     uint _9597 = asuint(_9594.x);
                                                     uint _9607 = min((_205 + _9597), NULL_SLOT);
                                                     uint _9612 = min((asuint(_9594.y) + (_9472 & 65535u)), 2147483584u) >> 2u;
-                                                    float3 _9622 = asfloat(uint3((rt_pool.Load(rq1_tri + 24u)), (rt_pool.Load(rq1_tri + 28u)), (rt_pool.Load(rq1_tri + 32u))));
+                                                    float3 _9622 = asfloat(uint3((RT_CORNER(rq1_tri, 24u)), (RT_CORNER(rq1_tri, 28u)), (RT_CORNER(rq1_tri, 32u))));
                                                     rt_count(5u, !(dot(cross(_9523 - _9572, _9622 - _9572), cross(_9523 - _9572, _9622 - _9572)) > 0.0f));
                                                     float _9623 = _9622.x;
                                                     float _9625 = _9622.y;
@@ -5111,9 +5117,10 @@ void comp_main()
                                                     uint _4953 = asuint(_4950.x);
                                                     uint _4963 = min((_205 + _4953), NULL_SLOT);
                                                     uint _4968 = min((asuint(_4950.y) + (_4909 & 65535u)), 2147483584u) >> 2u;
-                                                    uint _4970 = (rt_pool.Load(rq2_tri + 12u));
-                                                    uint _4973 = (rt_pool.Load(rq2_tri + 16u));
-                                                    uint _4976 = (rt_pool.Load(rq2_tri + 20u));
+                                                    RT_CORNERS(rq2_tri)
+                                                    uint _4970 = (RT_CORNER(rq2_tri, 12u));
+                                                    uint _4973 = (RT_CORNER(rq2_tri, 16u));
+                                                    uint _4976 = (RT_CORNER(rq2_tri, 20u));
                                                     float3 _4978 = asfloat(uint3(_4970, _4973, _4976));
                                                     float _4979 = _4978.x;
                                                     float _4981 = _4978.y;
@@ -5124,9 +5131,9 @@ void comp_main()
                                                     uint _5002 = asuint(_4999.x);
                                                     uint _5012 = min((_205 + _5002), NULL_SLOT);
                                                     uint _5017 = min((asuint(_4999.y) + (_4918 & 65535u)), 2147483584u) >> 2u;
-                                                    uint _5019 = (rt_pool.Load(rq2_tri + 0u));
-                                                    uint _5022 = (rt_pool.Load(rq2_tri + 4u));
-                                                    uint _5025 = (rt_pool.Load(rq2_tri + 8u));
+                                                    uint _5019 = (RT_CORNER(rq2_tri, 0u));
+                                                    uint _5022 = (RT_CORNER(rq2_tri, 4u));
+                                                    uint _5025 = (RT_CORNER(rq2_tri, 8u));
                                                     float3 _5027 = asfloat(uint3(_5019, _5022, _5025));
                                                     float _5028 = _5027.x;
                                                     float _5030 = _5027.y;
@@ -5137,7 +5144,7 @@ void comp_main()
                                                     uint _5052 = asuint(_5049.x);
                                                     uint _5062 = min((_205 + _5052), NULL_SLOT);
                                                     uint _5067 = min((asuint(_5049.y) + (_4927 & 65535u)), 2147483584u) >> 2u;
-                                                    float3 _5077 = asfloat(uint3((rt_pool.Load(rq2_tri + 24u)), (rt_pool.Load(rq2_tri + 28u)), (rt_pool.Load(rq2_tri + 32u))));
+                                                    float3 _5077 = asfloat(uint3((RT_CORNER(rq2_tri, 24u)), (RT_CORNER(rq2_tri, 28u)), (RT_CORNER(rq2_tri, 32u))));
                                                     rt_count(11u, !(dot(cross(_4978 - _5027, _5077 - _5027), cross(_4978 - _5027, _5077 - _5027)) > 0.0f));
                                                     float _5078 = _5077.x;
                                                     float _5080 = _5077.y;
