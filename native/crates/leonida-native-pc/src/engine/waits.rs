@@ -604,6 +604,11 @@ pub(crate) fn a_round_is_measured(base: usize) -> bool {
         unsafe { std::mem::transmute::<usize, extern "system" fn(usize)>(to)(7) };
     }
     assert_eq!(CALLED.load(Relaxed), 14, "the engine's function, once for each");
+    extern "system" fn sleeps(_: usize) -> usize {
+        std::thread::sleep(LONG + Duration::from_millis(3));
+        0
+    }
+    super::phases::sleeps_for_the_first(sleeps);
     // (And nobody says it a second time.)
     super::round::tests::waited_here().iter().all(|&took| took > 5.0) && longest(None, Duration::from_secs(60)).is_none()
 }

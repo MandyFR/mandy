@@ -467,6 +467,17 @@ fn kind_of(r: &Records, event: usize) -> Option<u32> {
     Some(unsafe { (at(n, r.kind) as *const u32).read() })
 }
 
+/// The render thread sleeps for the first of the engine's recording jobs, in `engines`: as if the engine called, whose records are memory of the test's.
+#[cfg(test)]
+pub(super) fn sleeps_for_the_first(engines: extern "system" fn(usize) -> usize) {
+    const EVENT: usize = 0x9001;
+    let r = RECORDS.get().expect("the engine's records are known");
+    // SAFETY: as above.
+    unsafe { ((r.first + DONE_AT) as *mut usize).write(EVENT) };
+    assert!(kind_of(r, EVENT).is_some() && waits_through(engines as *const () as usize) == waits as *const () as usize);
+    waits(EVENT);
+}
+
 /// What is to be called to wait for a job where the engine calls `engines`: that, or ours in front of it.
 pub(crate) fn waits_through(engines: usize) -> usize {
     if RECORDS.get().is_none() && !super::round::on() {
