@@ -17,6 +17,14 @@
     }
   }
 
+  async function openCoffee(): Promise<void> {
+    try {
+      await commands.openLink('coffee')
+    } catch (error) {
+      notices.push({ tone: 'error', title: t('top.coffee_failed'), body: String(error) })
+    }
+  }
+
   async function exportLogs(): Promise<void> {
     saving = true
     try {
@@ -46,6 +54,10 @@
     </Button>
     <Button variant="ghost" onclick={() => void openDiscord()}>
       {t('setup.help.discord')}
+      <span aria-hidden="true">↗</span>
+    </Button>
+    <Button variant="ghost" onclick={() => void openCoffee()}>
+      Buy Me a Coffee
       <span aria-hidden="true">↗</span>
     </Button>
     <label class="diag">

@@ -16289,11 +16289,16 @@ pub fn request_immediate_state_sync() {
 /// Returns every connected peer's live driven (`spawned_veh_ptr`) AND parked (`parked_veh_ptr`)
 /// proxy vehicle pointers paired with their world positions for Host/Client `WORLD_SYNC` exclusions.
 pub fn active_peer_vehicle_exclusions() -> Vec<(u64, [f32; 3])> {
+    // Leonida: while another thread has the session, what it said last: with an empty list a friend's parked car would be
+    // one of the host's streets for that update, told of to everybody, and made a second time.
+    static LAST: Mutex<Vec<(u64, [f32; 3])>> = Mutex::new(Vec::new());
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
     if !is_active() {
+        last.clear();
         return Vec::new();
     }
     let Ok(rt) = COOP_RUNTIME.try_lock() else {
-        return Vec::new();
+        return last.clone();
     };
     let now_ms = coop_now_ms();
     let mut out = Vec::with_capacity(rt.peers.len() * 2);
@@ -16310,6 +16315,7 @@ pub fn active_peer_vehicle_exclusions() -> Vec<(u64, [f32; 3])> {
             out.push((p.parked_veh_ptr, p.parked_veh_pos));
         }
     }
+    last.clone_from(&out);
     out
 }
 
@@ -25426,6 +25432,11 @@ mod tests {
                 .any(|&(ptr, _)| ptr == car_a),
             "parked peer car must be listed in active_peer_vehicle_exclusions()"
         );
+        {
+            // Another thread has the session at that very moment.
+            let _busy = COOP_RUNTIME.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(active_peer_vehicle_exclusions().iter().any(|&(ptr, _)| ptr == car_a), "nor is it forgotten meanwhile");
+        }
         assert_eq!(
             local_recently_exited_veh_pos(),
             Some([100.0, 200.0, 10.0]),
