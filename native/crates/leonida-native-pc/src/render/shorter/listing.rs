@@ -4,7 +4,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 /// A file for a moment.
-fn scratch(end: &str) -> std::path::PathBuf {
+pub(super) fn scratch(end: &str) -> std::path::PathBuf {
     static NEXT: AtomicU32 = AtomicU32::new(0);
     std::env::temp_dir().join(format!("leonida-listing-{}-{}.{end}", std::process::id(), NEXT.fetch_add(1, Relaxed)))
 }
@@ -82,6 +82,45 @@ impl Listing {
             of_a_logarithm(product).then(|| made(asks))
         });
         asks.fold([0, 0], |[all, free], asks| [all + 1, free + usize::from(asks.starts_with("fcmp fast "))])
+    }
+
+    /// How many guards `x == 0 ? 0 : x * r` stand in front of what the program writes with nothing behind them that makes a number of what is none, and how many of
+    /// those are free: a driver may take a `fast` question or product for one that never meets a no-number, and leave the guard out. Followed from each value that is
+    /// written back through guards, products and powers; a clamp, a least or a greatest ends the way, for a no-number ends there too.
+    /// It ends at sums and where branches join as well, though a no-number goes through: what lies behind is not seen.
+    pub(super) fn guards_of_outputs(&self) -> [usize; 2] {
+        let program = Blocks::of(&self.0);
+        let made = |value: &str| program.made.get(value).and_then(|line| line.split_once(" = ")).map_or("", |(_, what)| what);
+        let (mut met, mut free, mut seen) = (0, 0, HashSet::new());
+        let mut follows: Vec<&str> = program.lines.iter().flatten().filter(|line| line.contains(" @dx.op.storeOutput.f32(")).flat_map(|line| values(line)).collect();
+        while let Some(value) = follows.pop() {
+            if !seen.insert(value) {
+                continue;
+            }
+            let what = made(value);
+            let of_it: Vec<&str> = values(what).collect();
+            let is_product = |what: &str| what.starts_with("fmul ") && values(what).count() == 2;
+            match of_it[..] {
+                [asks, product] if what.starts_with("select i1 ") && what.contains(", float 0.000000e+00, float %") => {
+                    let (asks, product) = (made(asks), made(product));
+                    let asked = values(asks).next().filter(|_| asks.starts_with("fcmp ") && asks.contains("oeq float ") && asks.ends_with(", 0.000000e+00"));
+                    if is_product(product) && asked.is_some_and(|asked| values(product).any(|value| value == asked)) {
+                        met += 1;
+                        free += usize::from([asks, product].iter().any(|what| what.contains(" fast ")));
+                        follows.extend(values(product));
+                    }
+                }
+                _ if is_product(what) || what.contains(" @dx.op.unary.f32(i32 21, ") => follows.extend(of_it),
+                _ => {}
+            }
+        }
+        [met, free]
+    }
+
+    /// How many `mad`s the program has, and how many of them are marked, which NVIDIA's cards then take in two steps.
+    pub(super) fn mads(&self) -> [usize; 2] {
+        let all = || self.0.lines().filter(|line| line.contains(" @dx.op.tertiary.f32(i32 46,"));
+        [all().count(), all().filter(|line| line.contains("!dx.precise")).count()]
     }
 }
 

@@ -15,6 +15,7 @@ from source.
 | [frame-generation.md](frame-generation.md) | frame generation, and the third-party tools MFG Unlocker and OptiScaler on RTX 20 and 30 cards |
 | [mod-menu.md](mod-menu.md) | the F4 trainer menu |
 | [online.md](online.md) | F1 > Online: playing with others, what it touches, the saves |
+| [mod-sources.md](mod-sources.md) | Mod sources a player adds in the launcher, and how to write a catalogue |
 | [lua-modding.md](lua-modding.md) | Lua mods: the API, the sandbox, the mods kept with the source |
 | [faq.md](faq.md) | common questions |
 | [troubleshooting-and-crashes.md](troubleshooting-and-crashes.md) | exit codes, crashes, the page file and memory warnings, how to report a bug |

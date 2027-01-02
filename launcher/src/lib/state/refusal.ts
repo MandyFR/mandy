@@ -16,6 +16,26 @@ export function refusal(error: unknown): string {
       return t('mods.import.other_mod')
     case 'mod-changed':
       return t('mods.import.changed')
+    case 'source-address':
+      return t('mods.sources.no.address')
+    case 'source-busy':
+      return t('mods.sources.no.busy')
+    case 'source-person':
+      return t('mods.sources.no.person')
+    case 'source-robots':
+      return t('mods.sources.no.robots')
+    case 'source-gone':
+      return t('mods.sources.no.gone')
+    case 'source-nothing':
+      return t('mods.sources.no.nothing')
+    case 'source-big':
+      return t('mods.sources.no.big')
+    case 'source-hash':
+      return t('mods.sources.no.hash')
+    case 'mod-value':
+      return t('mods.settings.value')
+    case 'mod-since':
+      return t('mods.since')
     default:
       return tBackend(message)
   }

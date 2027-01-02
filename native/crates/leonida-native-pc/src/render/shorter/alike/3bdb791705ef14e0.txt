@@ -1,0 +1,258 @@
+# The paint of cars. Each strip has another material of 256, another set of decals, and turns another way; the pictures go over them from slowly to fast.
+rounds 16
+again 8
+target 256 256
+front own
+each
+rounded 0 1 2 3 4 5           # the pack's own may join a product with a sum where ours does not
+hand COLOR0 f 0 255          # how the paint is worn
+hand COLOR1 f 0 1
+hand COLOR3 u 0 0xffff       # material, and set of decals
+hand TEXCOORD0 along 0.5
+hand TEXCOORD1 along 0.4
+hand TEXCOORD2 along 0.3
+hand TEXCOORD3 f -3 3
+hand TEXCOORD5.3 one 1.0 -1.0
+hand TEXCOORD6.3 f 0 2
+hand TEXCOORD23.2 one 0.0 1.0
+hand TEXCOORD23.3 f 0.5 3
+b128 f 0 1
+b128 @5 one 0.0 1.0
+b128 @49 one 0.0 0.0 0.4
+b128 @50 one 0.0 1.0
+b128 @81 one -1.0 2.0
+# What the draw leaves out.
+b129 one 0 0 0 0x80 0x10014 0x200 0x1000 0x2440 0x4100 0x30008
+t128 f 0.1 0.9
+t128 @76 = 0.01 0.06 0.5 4.0 0.4 0.3
+t128 @380 u 0 63
+t128 @414 f 0.2 1
+t128 @432 = 0.1 0.8
+t128 @451 one 0 0x200000
+t129 f 0.5 4
+t130 u 0 3
+t131 f 0 1
+t132 u 0 3
+# An instance: how much of each trait shows (24 to 44), dirt, water, snow.
+size s0 1700
+s0 f 0.05 0.95
+s0 @10+395 f 0 0.5
+s0 @11+395 f 0.2 0.8
+s0 @12+395 f 0.8 2
+s0 @14+395 f -0.5 0.5
+s0 @15+395 f 0 1
+s0 @68+395 f 0 1
+s0 @71+395 f 0.4 1.4
+s0 @72+395 f -1 1
+s0 @75+395 f 2 4
+s0 @24+395 f 0.1 2
+s0 @31+395 one 0.0 0.0 0.2 0.5
+s0 @38+395 one 0 0 1
+s0 @25+395 f 0.1 2
+s0 @32+395 one 0.0 0.0 0.2 0.5
+s0 @39+395 one 0 0 1
+s0 @26+395 f 0.1 2
+s0 @33+395 one 0.0 0.0 0.2 0.5
+s0 @40+395 one 0 0 1
+s0 @27+395 f 0.1 2
+s0 @34+395 one 0.0 0.0 0.2 0.5
+s0 @41+395 one 0 0 1
+s0 @28+395 f 0.1 2
+s0 @35+395 one 0.0 0.0 0.2 0.5
+s0 @42+395 one 0 0 1
+s0 @29+395 f 0.1 2
+s0 @36+395 one 0.0 0.0 0.2 0.5
+s0 @43+395 one 0 0 1
+s0 @30+395 f 0.1 2
+s0 @37+395 one 0.0 0.0 0.2 0.5
+s0 @44+395 one 0 0 1
+s0 @126+395 = 0.1
+s0 @127+395 = 0.8
+s0 @128+395 = 0.0
+s0 @129+395 = 0.7
+s0 @130+395 = 0.2
+s0 @131+395 = 0.9
+s0 @132+395 = 0.1
+s0 @133+395 = 0.6
+s0 @134+395 one 1.0 0.7 0.0
+s0 @135+395 f 0.3 1
+s0 @136+395 f 0.5 1.2
+s0 @88+395 f 0 0.2
+s0 @98+395 f 0 0.3
+s0 @99+395 f 0 0.3
+s0 @100+395 f 0 0.3
+s0 @111+395 f 0 0.2
+s0 @106+395 f 0.4 1.5
+s0 @104+395 f 0.4 1.5
+s0 @105+395 f 0.4 1.5
+s0 @137+395 one 0.0 0.8 0.9
+s0 @138+395 f 0 0.6
+s0 @141+395 = 0.3
+s0 @142+395 = 0.7
+s0 @179+395 u 0 3
+s0 @180+395 u 0 3
+s0 @184+395 u 0 2
+s0 @185+395 u 0 2
+s0 @187+395 f 0.2 1
+s0 @188+395 = 0.8
+s0 @189+395 = 0.3
+s0 @239+395 f 3 30
+s0 @152+395 = 0.1
+s0 @153+395 = 0.6
+s0 @161+395 = 0.0
+s0 @162+395 = 0.1
+s0 @163+395 = 0.7
+s0 @165+395 = 0.0
+s0 @166+395 = 0.5
+s0 @167+395 = 0.1
+s0 @168+395 = 0.9
+s0 @173+395 = 0.1
+s0 @174+395 = 0.8
+# The paints: bytes, and for some no colour of their own, no traits, one solid.
+s2 u 0 0xffffffff
+s2 @4+57 one 0 0x00302010 0x00ff8040 0x80000000 0xffffffff
+s2 @8+57 one 0 0xffffff 0x204080
+s2 @15+57 one 0x08404020 0x0140ff10 0x00804000 0x0980f0c0
+s2 @16+57 one 0 0 0x00a080ff 0x6060c0ff 0x80000000 0x009040c0
+s2 @17+57 one 0 0 0 0x600000 0x4040 0x11000000 0x28000000
+s2 @18+57 one 0 0 0 0xa0000000 0xff80c0e0 0x4060ff
+s2 @35+57 one 0 0x204060
+s2 @36+57 one 0 0x300000
+s2 @54+57 one 0 0x40e0ff
+s2 @55+57 one 0 0x500000
+# The materials: the kinds (12) say what a paint has.
+s3 u 0 0xffffffff
+s3 @5+25 u 0x20003800 0xff003e00
+s3 @5+25 bits 0 16 u 0x3800 0x4200
+s3 @2+25 one 0x030201 0x010302 0x20304
+s3 @3+25 one 0 0 0x101 0x404040
+s3 @4+25 one 0xffffff 0xc0ff80 0x102030
+s3 @6+25 one 0x030201 0x010302 0x20304
+s3 @7+25 one 0 0 0x101 0x404040
+s3 @8+25 one 0xffffff 0xc0ff80 0x102030
+s3 @9+25 bits 0 16 u 0x3800 0x4200
+s3 @10+25 one 0xc0403000 0xe0203400 0xa010b000
+s3 @12+25 one 1 5 1 5 0x10000001 0x20000003 0x30000401 0x8000100 0x400 0x40000000 0x2009 0x21001 0x11001 0x19 0x1240001 0x92480003 0
+s3 @13+25 u 0x3000 0x3e00
+s3 @16+25 one 0xc0401040 0x80208020
+s3 @17+25 one 0xc0401040 0x80208020
+s3 @18+25 one 0x608010 0x40ff00
+s3 @19+25 one 0xc020 0x8000
+s3 @20+25 one 0x80204030 0x60106020
+s3 @21+25 one 0x80204030 0x60106020
+s3 @22+25 one 0xff80c040 0x80ff4080
+# The pictures' numbers, each at its place.
+s4 = 200 0 0 220 221 201 0 0 222 202 203 0 204 205 0 223 0 206 0 0 207 208 0 209
+# Sets of decals, and the decals: which coordinates, what it covers, how it is laid, inks and lights.
+s5 bits 0 16 one 0 1 3 7 12 21
+s5 bits 16 16 one 0 2 5 9 17
+s1 u 0 0xffffffff
+s1 @0+16 one 1 0x102 0x203 0x300 0x4
+s1 @1+16 = 0x30002c00
+s1 @2+16 one 0x38003c00 0xb0003a00
+s1 @3+16 one 0x3c003000 0x3900b400
+s1 @4+16 one 0 0xff8040 0x20
+s1 @8+16 one 0 0x80ff20
+s1 @9+16 one 210 211 212 0
+s1 @10+16 one 213 0 214
+s1 @12+16 one 0.0 1.0
+s6 one 0 0x20000
+s7 u 0 7
+s7 bits 16 16 u 0 3
+s8 one 0xffff 0x40c0 0xff00 0x80 0
+s9 f -1 1
+kind h200 2D
+size h200 64 64
+mips h200 7
+half h200
+h200 f 0 1
+kind h201 2D
+size h201 64 64
+mips h201 7
+half h201
+h201 f 0 1
+kind h202 2D
+size h202 64 64
+mips h202 7
+half h202
+h202 f 0 1
+kind h203 2D
+size h203 64 64
+mips h203 7
+half h203
+h203 f 0 1
+kind h204 2D
+size h204 64 64
+mips h204 7
+half h204
+h204 f 0 1
+kind h205 2D
+size h205 64 64
+mips h205 7
+half h205
+h205 f 0 1
+kind h206 2D
+size h206 64 64
+mips h206 7
+half h206
+h206 f 0 1
+kind h207 2D
+size h207 64 64
+mips h207 7
+half h207
+h207 f 0 1
+kind h208 2D
+size h208 64 64
+mips h208 7
+half h208
+h208 f 0 1
+kind h209 2D
+size h209 64 64
+mips h209 7
+half h209
+h209 f 0 1
+kind h210 2D
+size h210 64 64
+mips h210 7
+half h210
+h210 f 0 1
+kind h211 2D
+size h211 64 64
+mips h211 7
+half h211
+h211 f 0 1
+kind h212 2D
+size h212 64 64
+mips h212 7
+half h212
+h212 f 0 1
+kind h213 2D
+size h213 64 64
+mips h213 7
+half h213
+h213 f 0 1
+kind h214 2D
+size h214 64 64
+mips h214 7
+half h214
+h214 f 0 1
+kind h220 2DA
+size h220 32 32 8
+mips h220 6
+half h220
+h220 f 0 1
+kind h221 2DA
+size h221 32 32 8
+mips h221 6
+half h221
+h221 f 0 1
+kind h222 2DA
+size h222 32 32 8
+mips h222 6
+half h222
+h222 f 0 1
+kind h223 2DA
+size h223 32 32 8
+mips h223 6
+half h223
+h223 f 0 1

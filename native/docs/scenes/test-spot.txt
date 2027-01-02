@@ -18,7 +18,8 @@
 #   player hide|show            hides the player, whose idle pose differs run to run
 #   key NAME [TIMES]            presses a key as the player would (up, down, left, right, enter, escape, tab, pageup, pagedown, delete, space,
 #                               f1, f3, f7): for the panels over the picture, which alone hear of it while a scene runs
-#   set KEY VALUE               one of the settings of settings.ini gets another value while the title runs; the file stays as it is
+#   set KEY VALUE               one of the settings of settings.ini gets another value while the title runs; the file stays as it is. One
+#                               that only counts from the next start on is refused: it goes into the file before
 #   empty [on|off]              no pedestrians or traffic: the usual engine's `world.empty`, run in the title's own update (it needs the trainer on,
 #                               or LEONIDA_GAME_ACTIONS=1): those within 150 m of the player go, and no new ones come
 # Whoever sits there can take over at any time: pads, keys and the mouse always reach the title. From the first touch to
