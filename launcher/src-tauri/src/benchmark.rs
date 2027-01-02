@@ -898,14 +898,14 @@ fn portwatch(base: &Path, config: &Config, board: &Board, track: &Course, contro
     if native {
         ensure_native_ready(native_engine::is_there(&core), native_engine::state(config))?;
     }
-    let title_settings = settings::read_optional(&settings::path(&own))?;
+    let title_settings = settings::read_bytes(&settings::path(&own))?;
     let (config, overrides) = board_config(config, &settings::load(&own)?, board)?;
     let package = install_package(base, HEADLESS, HEADLESS_URL, HEADLESS_SHA256, &["mods/VIrage.asi", "mods/VIrage.ini", "VIrage-App.exe"])?;
     let history = base.join("benchmarks");
     fs::create_dir_all(&history)?;
     let dir = std::path::absolute(tempfile::Builder::new().prefix("portwatch-").tempdir_in(&history)?.keep())?;
     let data = dir.join("data");
-    settings::atomic_write(&settings::path(&data), title_settings.as_bytes())?;
+    settings::atomic_write(&settings::path(&data), &title_settings)?;
     let values = settings::save(&data, &overrides)?;
     // (The library looks for its tracks beside itself.)
     copy_folder(&package.join("mods"), &dir)?;
@@ -1065,7 +1065,7 @@ pub fn run(base: &Path, config: &Config, request: &Request, control: &Control) -
     let game = std::path::absolute(config.paths.game_dir.join(GAME_EXE))?;
     let root = process::runtime_dir(&core)?;
     let data = config::data_dir(&config.paths.data_dir)?;
-    let title_settings = settings::read_optional(&settings::path(&data))?;
+    let title_settings = settings::read_bytes(&settings::path(&data))?;
     let native = native_engine::chosen(config);
     if native {
         ensure_native_ready(native_engine::is_there(&core), native_engine::state(config))?;
@@ -1100,7 +1100,7 @@ pub fn run(base: &Path, config: &Config, request: &Request, control: &Control) -
         }
         let isolated_data = scratch.path().join(variant.to_string());
         let ini = settings::path(&isolated_data);
-        settings::atomic_write(&ini, title_settings.as_bytes())?;
+        settings::atomic_write(&ini, &title_settings)?;
         let values = settings::save(&isolated_data, &overrides)?;
         let env = process::question_env(&config, &root)?;
         let cache = root.join(process::run_cache_dir(&config));
