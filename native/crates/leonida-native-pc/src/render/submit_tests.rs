@@ -1,3 +1,4 @@
+use super::super::mapper::tests::stands;
 use super::super::rays::own_buffer;
 use super::super::testgpu::{Gpu, take_away};
 use super::*;
@@ -397,11 +398,17 @@ fn how_far_a_lost_card_was_is_known_from_the_last_look() {
     let b = Bench { gpu, s, places };
     let done = Arc::new(Word::default());
     let began = Instant::now();
+    let first = stands(&b.s.mapper, &b.gpu.device, 3);
+    // SAFETY: ours.
+    unsafe { first.Signal(1) }.unwrap();
+    b.s.mapper.settle();
     b.s.go(0, vec![b.copy(false, 0, 1)]);
     b.s.signal(0, &done, 1);
     b.until("the batch", || done.now() == 1);
     assert_eq!(b.s.before_the_loss(), "", "the card is there");
     let never = AtomicU64::new(0);
+    // (Its lists wait for memory behind addresses as well, which the card does not get to.)
+    let _gate = stands(&b.s.mapper, &b.gpu.device, 5);
     b.s.go(0, vec![Order::Wait { address: never.as_ptr() as u64, value: 4 }, b.copy(false, 0, 1)]);
     b.s.signal(0, &done, 2);
     // (That it is looked at again and again says nothing: while a word is waited for that nobody was seen to write that is every millisecond.)
@@ -412,6 +419,7 @@ fn how_far_a_lost_card_was_is_known_from_the_last_look() {
     }
     take_away(&b.gpu.device);
     b.s.land();
+    b.s.look_at_mappings();
     let seen = began.elapsed().as_millis();
     std::thread::sleep(Duration::from_millis(60));
     let said = b.s.before_the_loss();
@@ -420,12 +428,36 @@ fn how_far_a_lost_card_was_is_known_from_the_last_look() {
     let word = never.as_ptr() as u64;
     let rest = format!(
         " ms before the loss was seen no signal came: its queues had come to signal 1 of 2, and that batch has a wait: the word at {word:#x} is to say 4, memory has 0; 0 of 0; 0 \
-         of 0; 0 of 0; 0 of 0 (Windows cuts all of them off at once: a list that is begun and not finished may only have been under way)"
+         of 0; 0 of 0; 0 of 0 (Windows cuts all of them off at once: a list that is begun and not finished may only have been under way); memory behind addresses, as it was seen "
     );
-    assert!(said.ends_with(&rest), "{said}");
+    // (The last look was five milliseconds before the loss at the least, and the last signal long before that.)
+    let (_, mapped) = said.split_once(&rest).unwrap_or_else(|| panic!("{said}"));
+    let (looked, mapped) = mapped.split_once(" ms before: ").unwrap_or_else(|| panic!("{said}"));
+    assert!((5..ms).contains(&looked.parse::<u128>().unwrap()), "{said}");
+    assert_eq!(mapped, "there after 3 times, and a queue was told to wait until it is after 5 (that may have come since)");
     println!("said it all");
     // (Nothing of a device that is gone is given back in order.)
     std::process::exit(0);
+}
+
+/// Our own thread sleeps while the card stands, and that is when it counts: who watches for that looks how far the memory behind addresses is.
+#[test]
+fn how_far_memory_is_is_looked_at_while_nothing_comes() {
+    let Some(b) = Bench::new() else { return };
+    let gate = stands(&b.s.mapper, &b.gpu.device, 3);
+    // SAFETY: ours.
+    unsafe { gate.Signal(1) }.unwrap();
+    b.s.mapper.settle();
+    let before = b.s.mapper.before_the_loss();
+    let s = b.s.clone();
+    // (It ends with the process.)
+    std::thread::spawn(move || super::super::standing::work(&s));
+    let began = Instant::now();
+    while b.s.mapper.before_the_loss() == before || b.s.looked.load(Relaxed) == 0 {
+        assert!(began.elapsed() < Duration::from_secs(5), "nobody looked");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!([before, b.s.mapper.before_the_loss()], ["there after 0 times, and no queue waited for more", "there after 3 times, and no queue waited for more"]);
 }
 
 #[test]
@@ -814,7 +846,8 @@ fn what_a_queue_is_to_write_is_not_said_ahead() {
     b.quiet();
 }
 
-/// Where memory says more than a queue is to write, the word falls by that write: who waits behind it waits for what comes then.
+/// Where memory says more than a queue is to write, the word falls by that write: a wait behind it is handed to the card and not left out. (Whether the card holds the queue for it is
+/// not asked here. While the fence still says more it does not.)
 #[test]
 fn a_word_that_falls_by_a_queues_first_write_is_waited_for() {
     let Some(b) = Bench::new() else { return };
@@ -852,6 +885,65 @@ fn a_word_that_falls_by_a_queues_first_write_is_waited_for() {
         done.now() == 1
     });
     assert_eq!((came, skipped, signals.fell.load(Relaxed)), (true, 0, 1));
+    b.quiet();
+}
+
+/// Our thread has looked, so the fence has what memory said, and nobody waits any more. The first write says less: the word fell all the same, and a wait behind that is not left out.
+#[test]
+fn a_word_that_falls_after_our_thread_has_looked_counts_as_one_that_fell() {
+    let Some(b) = Bench::new() else { return };
+    let (word, done) = (AtomicU64::new(9), Arc::new(Word::default()));
+    let address = word.as_ptr() as u64;
+    // SAFETY: a plain creation.
+    let gate: ID3D12Fence = unsafe { b.gpu.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+    b.s.go(0, vec![Order::Wait { address, value: 5 }]);
+    b.s.signal(0, &done, 1);
+    b.until("the wait, by the look", || done.now() == 1);
+    // SAFETY: a queue and a fence of the same device.
+    unsafe { b.s.cards[0].queue.Wait(&gate, 1) }.unwrap();
+    b.s.go(0, vec![Order::Write { address, value: 6 }, Order::Wait { address, value: 7 }]);
+    b.s.signal(0, &done, 2);
+    let seen = (b.s.signals.there.load(Relaxed), b.s.signals.fell.load(Relaxed));
+    let fence = lock(&b.s.signals.all)[&address].fence.clone();
+    // SAFETY: a fence of ours.
+    unsafe { gate.Signal(1) }.unwrap();
+    // (The fence and not memory: that may have the 6 ahead of the queue.)
+    // SAFETY: a plain query.
+    b.until("the write", || unsafe { fence.GetCompletedValue() } == 6);
+    // (Nothing is judged before the batch is through, whether the card held the queue or not.)
+    b.s.told(address, 7);
+    b.until("the batch", || done.now() == 2);
+    assert_eq!(seen, (0, 1), "(waits left out, falls counted)");
+    b.quiet();
+}
+
+/// Each of two queues waits for what the other writes behind its own wait, and memory says enough of both words already. (The number of the queue that writes does not tell of it.)
+#[test]
+fn two_queues_that_wait_for_each_others_words_go_on() {
+    let Some(b) = Bench::new() else { return };
+    let words = [5, 5].map(AtomicU64::new);
+    let at = words.each_ref().map(|w| w.as_ptr() as u64);
+    let done: [Arc<Word>; 2] = Default::default();
+    for (which, other) in [(0, 1), (1, 0)] {
+        b.s.go(which, vec![Order::Wait { address: at[which], value: 5 }, Order::Write { address: at[other], value: 6 }]);
+        b.s.signal(which, &done[which], 1);
+    }
+    let began = Instant::now();
+    while done.iter().any(|d| d.now() != 1) && began.elapsed() < Duration::from_secs(2) {
+        b.s.land();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let (came, far) = (done.iter().all(|d| d.now() == 1), b.s.how_far());
+    let told = [&b.s.signals.strange, &b.s.signals.already, &b.s.signals.own].map(|n| n.load(Relaxed));
+    // (Before anything is judged, as above.)
+    for address in at.iter().filter(|_| !came) {
+        // SAFETY: a fence of ours.
+        unsafe { lock(&b.s.signals.all)[address].fence.Signal(5) }.unwrap();
+    }
+    b.until("both queues", || done.iter().all(|d| d.now() == 1));
+    b.until("both words in memory", || words.iter().all(|w| w.load(Acquire) == 6));
+    assert!(came, "{far}");
+    assert_eq!(told, [1, 1, 0]);
     b.quiet();
 }
 
