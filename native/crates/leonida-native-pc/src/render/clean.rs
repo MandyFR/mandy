@@ -66,8 +66,9 @@ struct Copied {
 /// What was read of them.
 struct Tally {
     began: Instant,
-    /// What they were as they were read last.
-    before: [u32; COUNTS],
+    /// What they were as they were read last. None: not read yet. They need not begin at nought: Windows' software card gave a new buffer with an old picture
+    /// in it, and the log would have told of a thousand million broken points.
+    before: Option<[u32; COUNTS]>,
     since: Since,
     /// When the log was told last, and whether it was of broken points.
     said: Option<(Instant, bool)>,
@@ -185,7 +186,7 @@ impl Since {
 
 impl Tally {
     fn new(began: Instant) -> Tally {
-        Tally { began, before: [0; COUNTS], since: Since::default(), said: None, first: None }
+        Tally { began, before: None, since: Since::default(), said: None, first: None }
     }
 
     /// Takes in what the program's words were as they were copied, and gives what the log is to be told of it now: that there are broken points at once and
@@ -193,12 +194,14 @@ impl Tally {
     /// copies takes a picture broken all over, in 4K at over 100 a second: the log then says too few.)
     fn take(&mut self, words: [u32; WORDS], copied: Copied, now: Instant) -> Option<String> {
         let counts: [u32; COUNTS] = std::array::from_fn(|n| words[n]);
-        for ((sum, now), before) in self.since.counts.iter_mut().zip(counts).zip(std::mem::replace(&mut self.before, counts)) {
+        // (The first copy, behind the first picture, says where they begin: that picture is told of in no line.)
+        let Some(before) = self.before.replace(counts) else { return None };
+        for ((sum, now), before) in self.since.counts.iter_mut().zip(counts).zip(before) {
             *sum += u64::from(now.wrapping_sub(before));
         }
         self.since.looks = [0, 1].map(|n| self.since.looks[n] + copied.looks[n]);
         // (`PICTURES` of the program.)
-        if counts[4] != 0 && self.first.is_none() {
+        if self.since.counts[4] != 0 && self.first.is_none() {
             self.first = Some(copied.when - self.began);
         }
         let broken = self.since.counts != [0; COUNTS];
@@ -323,6 +326,8 @@ mod tests {
     const PLAIN: [f32; 4] = [0.5, 0.25, 0.125, 1.0];
     const NONE: f32 = f32::NAN;
     const ENDLESS: f32 = f32::INFINITY;
+    /// What a count is that stands in an old picture: 0.5.
+    const OLD: u32 = 0x3f00_0000;
 
     fn points() -> impl Iterator<Item = (u32, u32)> {
         (0..SIZE[0]).flat_map(|x| (0..SIZE[1]).map(move |y| (x, y)))
@@ -363,10 +368,17 @@ mod tests {
     /// Both through the program, of which so much is drawn: what comes out, and what was counted (no number, endless, more than 4 away, more than 16, pictures,
     /// movement).
     fn through(gpu: &Gpu, given: [Option<Seen>; 2], drawn: [[u32; 2]; 2], shown: bool) -> ([Option<ID3D12Resource>; 2], [u32; COUNTS]) {
-        let (mut kept, mut got) = (Kept::default(), Ok([None, None]));
+        let (mut kept, mut got) = (begun(gpu, 0), Ok([None, None]));
         gpu.run(|list| got = kept.record(&gpu.device, list, given, drawn, shown));
         let words = words(gpu, &kept);
         (got.unwrap(), std::array::from_fn(|n| words[n]))
+    }
+
+    /// With counts that begin there.
+    fn begun(gpu: &Gpu, at: u32) -> Kept {
+        let counted = Counted::new(&gpu.device).unwrap();
+        gpu.write_buffer(&counted.on_card, 0, &[at; WORDS].map(u32::to_le_bytes).concat());
+        Kept { counted: Some(counted), ..Kept::default() }
     }
 
     /// All the program's words as they are on the card.
@@ -623,25 +635,30 @@ mod tests {
         }
     }
 
-    /// The counts go on from one frame to the next. Those of the copy before are read as the next one is made, and go to the log with how much was looked
-    /// at until then.
+    /// The counts go on from one frame to the next, from wherever the card's memory stood when they were begun. Those of the copy before are read as the next
+    /// one is made, and go to the log with how much was looked at until then: the first says where they begin.
     #[test]
-    fn the_counts_of_two_frames_add_up_and_come_back() {
+    fn the_counts_go_on_from_where_they_stood_and_come_back() {
         let Some(gpu) = Gpu::get() else { return };
         let picture = filled(&gpu, COLOUR, &|x, y| if (x, y) == (7, 9) { vec![NONE; 4] } else { PLAIN.to_vec() });
         let moves = filled(&gpu, MOVES, &|x, y| if (x, y) == (1, 1) { vec![NONE; 2] } else { vec![0.0; 2] });
-        let mut kept = Kept::default();
-        for frame in 1..=2 {
-            // (As if the copy before were long ago.)
-            if let Some(copied) = kept.counted.as_mut().and_then(|counted| counted.copied.as_mut()) {
-                copied.when -= GONE;
+        // (Nought, an old picture's float, and so near the end that they go round.)
+        for stood in [0, OLD, u32::MAX] {
+            let mut kept = begun(&gpu, stood);
+            for frame in 1..=3u32 {
+                // (As if the copy before were long ago.)
+                if let Some(copied) = kept.counted.as_mut().and_then(|counted| counted.copied.as_mut()) {
+                    copied.when -= GONE;
+                }
+                gpu.run(|list| drop(kept.record(&gpu.device, list, [Some((&picture, COLOUR)), Some((&moves, MOVES))], [SIZE, [32, 32]], false).unwrap()));
+                let counted = kept.counted.as_ref().unwrap();
+                assert_eq!(counted.copied.map(|c| (c.looks, c.drawn)), Some(([1, 1], SIZE)), "{stood:#x}, frame {frame}");
+                let after = |frames: u32| [1, 0, 0, 0, 1, 1].map(|n: u32| stood.wrapping_add(n * frames));
+                let [a, b, c, d, e, f] = after(frame);
+                assert_eq!(counted.read(), Some([a, b, c, d, e, f, frame, 9 << 16 | 7]), "{stood:#x}, frame {frame}");
+                let told = &counted.tally;
+                assert_eq!((told.before, told.said.map(|said| said.1)), ((frame > 1).then(|| after(frame - 1)), (frame == 3).then_some(true)), "{stood:#x}, frame {frame}");
             }
-            gpu.run(|list| drop(kept.record(&gpu.device, list, [Some((&picture, COLOUR)), Some((&moves, MOVES))], [SIZE, [32, 32]], false).unwrap()));
-            let counted = kept.counted.as_ref().unwrap();
-            assert_eq!(counted.copied.map(|c| (c.looks, c.drawn)), Some(([1, 1], SIZE)), "frame {frame}");
-            assert_eq!(counted.read(), Some([frame, 0, 0, 0, frame, frame, frame, 9 << 16 | 7]), "frame {frame}");
-            let told = &counted.tally;
-            assert_eq!((told.before, told.said.map(|said| said.1)), ([frame - 1, 0, 0, 0, frame - 1, frame - 1], (frame == 2).then_some(true)), "frame {frame}");
         }
         assert!(gpu.complaints().is_empty(), "{:?}", gpu.complaints());
     }
@@ -653,7 +670,7 @@ mod tests {
         let sound = filled(&gpu, COLOUR, &|_, _| PLAIN.to_vec());
         let one = filled(&gpu, COLOUR, &|x, y| if (x, y) == (37, 21) { vec![NONE; 4] } else { PLAIN.to_vec() });
         let many = filled(&gpu, COLOUR, &|x, y| if x > 50 && y > 40 { vec![ENDLESS; 4] } else { PLAIN.to_vec() });
-        let mut kept = Kept::default();
+        let mut kept = begun(&gpu, 0);
         let mut after = |picture: &ID3D12Resource| {
             gpu.run(|list| drop(kept.record(&gpu.device, list, [Some((picture, COLOUR)), None], [SIZE; 2], false).unwrap()));
             let [.., pictures, _, last, place] = words(&gpu, &kept);
@@ -674,8 +691,17 @@ mod tests {
         let began = Instant::now();
         let after = |seconds: u64| began + Duration::from_secs(seconds);
         // (The copy that is read was made five seconds before.)
-        let take = |tally: &mut Tally, words: [u32; WORDS], looks: [u32; 2], seconds: u64| tally.take(words, Copied { when: after(seconds - 5), looks, drawn: [1920, 1080] }, after(seconds));
-        let mut tally = Tally::new(began);
+        // (And the counts stood at an old picture's floats.)
+        let take = |tally: &mut Tally, words: [u32; WORDS], looks: [u32; 2], seconds: u64| {
+            let words = std::array::from_fn(|n| if n < COUNTS { words[n].wrapping_add(OLD) } else { words[n] });
+            tally.take(words, Copied { when: after(seconds - 5), looks, drawn: [1920, 1080] }, after(seconds))
+        };
+        let new = || {
+            let mut tally = Tally::new(began);
+            assert_eq!(take(&mut tally, [0; 8], [1, 1], 5), None, "where they begin");
+            tally
+        };
+        let mut tally = new();
         let place = 402 << 16 | 845;
         assert_eq!(take(&mut tally, [0; 8], [300, 300], 30), None);
         let line = take(&mut tally, [0; 8], [300, 300], 60).unwrap();
@@ -699,7 +725,7 @@ mod tests {
         assert_eq!(take(&mut tally, [9, 4, 20, 2, 8, 9, 730, place], [100, 100], 784), None, "nothing new");
         let line = take(&mut tally, [9, 4, 20, 2, 8, 9, 730, place], [100, 100], 785).unwrap();
         assert!(line.contains("no broken point in 200 pictures; none in how things moved"), "{line}");
-        let mut moves_alone = Tally::new(began);
+        let mut moves_alone = new();
         assert_eq!(take(&mut moves_alone, [0; 8], [0, 100], 59), None);
         let line = take(&mut moves_alone, [0; 8], [0, 100], 60).unwrap();
         assert!(line.contains("the picture is not looked at (with raw reflections it never is); none in how things moved"), "{line}");
