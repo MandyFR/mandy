@@ -687,6 +687,59 @@ fn a_root_view_that_names_nothing_is_counted() {
     d.quiet();
 }
 
+/// A program that reads constants nobody bound gets what lies in the noughts' place, whatever that is: a colour, a light or a size out of nowhere. So somebody
+/// has to write them.
+#[test]
+fn constants_nobody_bound_are_what_lies_in_the_noughts_place() {
+    const READS: &str = "cbuffer A : register(b128, space1) { uint4 a; }; cbuffer B : register(b129, space1) { uint4 b; };
+        RWByteAddressBuffer o : register(u4, space1); [numthreads(1, 1, 1)] void main() { o.Store2(0, uint2(a.y, b.y)); }";
+    let Some(code) = compiled("cs_6_6", READS) else { return };
+    let data = Data {
+        stage: COMPUTE,
+        roots: [vec![128, 129], vec![], vec![ROOT_UAV]],
+        cbvs: vec![[128, u32::from(TABLE_A), 0], [129, u32::from(TABLE_A), 1]],
+        ..Data::default()
+    };
+    let object = Object { programs: vec![(5, 0xc0de)], parts: vec![] };
+    let Some(mut d) = Desk::new("constants-nobody-bound", &[(0xc0de, 3, 0, data.written(), code)], &[object]) else { return };
+    let table = d.layout(2, &[], &[], &[(1, 0), (2, 1)]);
+    let program = d.m.take(0x130);
+    [0xffu8, 0xff, TABLE_A, 0xff].iter().enumerate().for_each(|(i, s)| put(program + 0x108 + i, *s));
+    put(program + 0xe8 + 16, table);
+    put(program + 0x112, [ROOT_UAV, 1]);
+    put(program + 0x120, 1usize);
+    d.set(at::PROGRAM, program);
+    d.set(Pipe::Compute.values().3, RESULTS);
+    // (The first has some, the second none.)
+    d.arena_words(0x100, &[0, 41, 0, 0]);
+    d.constants(1, ARENA + 0x100, 16);
+    let ran = |d: &mut Desk| {
+        d.write(RESULTS, &[9, 9]);
+        // SAFETY: the context is as the engine leaves it before a dispatch, and this is its thread.
+        unsafe { d.rec.dispatch([1, 1, 1], None) };
+        d.results(2)
+    };
+    assert_eq!(ran(&mut d), [41, 0]);
+    // SAFETY: a row of constants in the mapping; nothing runs on the card.
+    (0..64).for_each(|n| unsafe { (d.r.nothing.cpu as *mut u32).add(n).write_volatile(0x3f00_0000) });
+    assert_eq!(ran(&mut d), [41, 0x3f00_0000]);
+    assert_eq!(d.gpu.complaints(), Vec::<String>::new());
+}
+
+/// Somebody writes those noughts: new memory can hold anything. (On Intel's cards it is addresses without memory; where they are not to be had, the same.)
+#[test]
+fn what_nobody_bound_is_nought_whatever_the_memory_held() {
+    let Some(gpu) = Gpu::get() else { return };
+    super::super::views::OLD.set(Some([0x3f00_0000, 0x7fc0_0000, 7, u32::MAX]));
+    let (nothing, other) = (super::nothing(&gpu.device), Mapped::new(&gpu.device, 256));
+    super::super::views::OLD.set(None);
+    let (nothing, other) = (nothing.expect("a buffer"), other.expect("a buffer"));
+    assert!(gpu.read_buffer(&nothing.resource, 0, nothing.bytes.min(super::NOTHING)).iter().all(|b| *b == 0));
+    // (Memory nobody writes is as it was: so this test sees it.)
+    assert_eq!(gpu.read_buffer(&other.resource, 16, 8), [0, 0, 0, 0x3f, 0, 0, 0xc0, 0x7f]);
+    assert_eq!(gpu.complaints(), Vec::<String>::new());
+}
+
 /// The gathers of far light stand between barriers on a Radeon alone, and do what they did there.
 #[test]
 fn a_gather_of_far_light_runs_between_barriers_on_a_radeon() {
@@ -2115,6 +2168,99 @@ fn draws_of_every_kind_make_the_picture_they_should() {
     }
     d.rec.segment();
     d.r.frame();
+    d.quiet();
+}
+
+/// The line of a long wait names the program that reads the texture: of a draw that of the stage whose view it is, and not the first the draw has.
+#[test]
+fn a_long_wait_names_the_program_of_the_stage_that_reads() {
+    use super::super::files_tiles::{self as tiles, tests as painted};
+    let sources = [("vs_6_0", PLACES), ("ps_6_0", SHOWS_DEPTH), ("cs_6_0", READS_PICTURE)];
+    let code: Vec<_> = sources.iter().map_while(|(profile, source)| compiled(profile, source)).collect();
+    let Ok([places, shows, picture]) = <[Vec<u8>; 3]>::try_from(code) else { return };
+    let a = u32::from(TABLE_A);
+    let programs = [
+        (0x51, 1, 0, Data { words: vec![[0, u32::from(CONSTANTS), FROM_CONSTANTS, 1]], ..Data::of(VERTEX) }.written(), places),
+        (0x53, 2, 0, Data { srvs: vec![[0, a, 1, 2]], ..Data::of(PIXEL) }.written(), shows),
+        (0x54, 3, 0, Data { srvs: vec![[0, a, 0, 2]], roots: [vec![], vec![], vec![ROOT_UAV]], ..Data::of(COMPUTE) }.written(), picture),
+    ];
+    let objects = [drawing(3, 0x53, false), Object { programs: vec![(5, 0x54)], parts: vec![] }];
+    let Some(mut d) = Desk::new("reader", &programs, &objects) else { return };
+    let pipeline = d.m.take(0x40);
+    put(pipeline + 0x1d, 0x80u8);
+    put(pipeline + 0x38, 1usize);
+    let (of_draws, of_dispatches) = (d.layout(2, &[(4, 1)], &[], &[(1, 0)]), d.layout(2, &[(6, 0)], &[], &[]));
+    let layout = d.m.take(0x90);
+    put(layout + 0x30, of_draws);
+    put(layout + 0x50, [TABLE_A, 0xff, 0xff, 0xff]);
+    put(layout + 0x56, [CONSTANTS, 2]);
+    put(layout + 0x80, pipeline);
+    d.set(at::LAYOUT, layout);
+    let program = d.m.take(0x130);
+    put(program + 0xe8, of_dispatches);
+    put(program + 0x108, [TABLE_A, 0xff, 0xff, 0xff]);
+    put(program + 0x112, [ROOT_UAV, 1]);
+    put(program + 0x120, 2usize);
+    d.set(Pipe::Compute.values().3, RESULTS);
+    let shape = |format, flags| [3, 0, 0, 0, 8, 0, 8, 1 | 1 << 16, format, 1, 0, 0, flags, 0u32];
+    let [colour, depth] = [(28, TARGET), (40, DEPTH)].map(|(format, flags)| api::plain(shape(format, flags), 0));
+    let (onto, deep) = (d.onto(0, colour, false, None), d.onto(0, depth, true, None));
+    d.set(at::TARGETS, onto);
+    d.set(at::TARGET_COUNT, 1u32);
+    d.set(at::DEPTH, deep);
+    d.set(at::VIEWPORT, [0f32, 0.0, 8.0, 8.0, 0.0, 1.0]);
+    d.set(at::SCISSOR, [0i32, 0, 8, 8]);
+    d.write(HIGH, &[-1f32, 1.0, 3.0, 1.0, -1.0, -3.0].map(f32::to_bits));
+    d.write(HIGH + 0x100, &[1f32.to_bits(); 12]);
+    let buffer = |d: &mut Desk, address: u64, count: u32, stride: u16| {
+        let o = d.m.take(0x40);
+        put(o + 0x38, address);
+        put(o + 8, count);
+        put(o + 0xc, stride | 0x3000);
+        o
+    };
+    let (of_places, of_colours) = (buffer(&mut d, HIGH, 3, 8), buffer(&mut d, HIGH + 0x100, 3, 16));
+    d.set(at::VERTEX, [of_places, 0, of_colours]);
+    d.set(at::VERTEX_COUNT, 3u32);
+    d.set(at::VERTEX_PLACE, [8u64, 0, 16]);
+    d.arena_words(0x40, &[0f32.to_bits()]);
+    d.constants(1, ARENA + 0x40, 16);
+    d.set(Pipe::Graphics.values().1, [0u32, 0.5f32.to_bits()]);
+    d.set(at::PIPELINE, pipeline);
+    d.set(at::TOPOLOGY, 4u8);
+    // A texture of the title's in place 34, too large to be had any other way, which comes only when somebody has waited long enough.
+    let key = painted::described(3, 256, 256, 1, 1, 28);
+    let (texels, _) = painted::painted(&tiles::layout(&key).expect("a layout"), 3);
+    let address = texels.as_ptr() as u64;
+    let mut desc = [0; 16];
+    (desc[0], desc[1], desc[2], desc[5], desc[10], desc[11]) = (28, 4, 0x1688, 1, address as u32, (address >> 32) as u32);
+    d.r.views.describe(34, &Says::Placed { unordered: false, resource: key, desc });
+    let record = d.record(34);
+    d.bind(0, 4, record);
+    d.bind(0, 6, record);
+    let files = d.r.views.files.clone();
+    let late = |work: &mut dyn FnMut()| {
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(Duration::from_millis(60));
+                files.settle();
+            });
+            work();
+        });
+        files.said().pop().expect("a line")
+    };
+    // SAFETY: the context is as the engine leaves it before a draw and a dispatch, and this is its thread.
+    let of_a_draw = late(&mut || unsafe { d.rec.draw(Work::Vertices { count: 3, instances: 1, first: 0 }) });
+    assert!(of_a_draw.contains("256x256, format 28, ") && of_a_draw.contains("; pixel program 0000000000000053 reads it; "), "{of_a_draw}");
+    files.memory_written(address);
+    d.set(at::PROGRAM, program);
+    d.raise(engine::table_bits(0));
+    // SAFETY: as above.
+    let of_a_dispatch = late(&mut || unsafe { d.rec.dispatch([1, 1, 1], None) });
+    assert!(of_a_dispatch.contains("; compute program 0000000000000054 reads it; "), "{of_a_dispatch}");
+    d.rec.tell();
+    assert_eq!((d.count(|c| &c.draws), d.count(|c| &c.left_out), files.said().len()), (1, 0, 2), "{}", d.r.line());
+    d.rec.end();
     d.quiet();
 }
 

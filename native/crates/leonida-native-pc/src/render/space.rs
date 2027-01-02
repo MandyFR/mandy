@@ -38,7 +38,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock};
 use std::time::Instant;
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -60,6 +60,7 @@ use super::views::Mapped;
 use crate::d3d::err;
 use crate::system::pieces;
 
+mod close_up;
 mod portions;
 use portions::{Behind, Opened};
 
@@ -84,6 +85,45 @@ const fn wide(mac: bool) -> u64 {
 /// use keeps all of it, so smaller ones leave less of them half empty, and cost no more to make. But with heaps of 1 MiB a player's card drew 10.8 fps
 /// where it had drawn 25, and 24 without memory of this kind.
 const HEAP: u64 = 4 << 20;
+/// Fewer bytes than this are read as they come.
+const STREAMED: usize = 128;
+
+/// Copies what the processor sees of the card's memory. It is not kept in the processor's caches, and a plain load goes over the bus for its own few bytes
+/// alone; one that streams brings 64 at once. From ordinary memory both do the same. (Origin: NOTICE.md.) `LEONIDA_NATIVE_STREAM_READS=0`: plain loads.
+///
+/// # Safety
+/// `from` can be read and `to` written for `len` bytes, and they do not overlap.
+unsafe fn copy_from_card(from: *const u8, to: *mut u8, len: usize) {
+    static STREAMS: OnceLock<bool> = OnceLock::new();
+    if len >= STREAMED && *STREAMS.get_or_init(|| std::is_x86_feature_detected!("avx2") && super::stays_on("LEONIDA_NATIVE_STREAM_READS")) {
+        // SAFETY: the processor has AVX2; the rest is the caller's.
+        unsafe { stream_from(from, to, len) };
+    } else {
+        // SAFETY: the caller's.
+        unsafe { std::ptr::copy_nonoverlapping(from, to, len) };
+    }
+}
+
+/// # Safety
+/// As [`copy_from_card`], and the processor has AVX2.
+#[target_feature(enable = "avx2")]
+unsafe fn stream_from(from: *const u8, to: *mut u8, len: usize) {
+    use std::arch::x86_64::{_mm_mfence, _mm256_storeu_si256, _mm256_stream_load_si256};
+    let mut at = ((from as usize).wrapping_neg() & 31).min(len);
+    // SAFETY: what comes first brings `from` to a multiple of 32; every load and store stays inside the two stretches.
+    unsafe {
+        std::ptr::copy_nonoverlapping(from, to, at);
+        // (Loads that stream may go ahead of others: not ahead of whatever was read or written before.)
+        _mm_mfence();
+        while len - at >= 32 {
+            let v = _mm256_stream_load_si256(from.add(at).cast());
+            _mm256_storeu_si256(to.add(at).cast(), v);
+            at += 32;
+        }
+        std::ptr::copy_nonoverlapping(from.add(at), to.add(at), len - at);
+    }
+}
+
 fn heap_bytes() -> u64 {
     static IS: OnceLock<u64> = OnceLock::new();
     *IS.get_or_init(|| heap_said(std::env::var("LEONIDA_NATIVE_RENDER_HEAP_MB").ok().as_deref()))
@@ -263,15 +303,18 @@ struct Tiles {
     /// For each tile the places in the windows it was mapped to; some show another one by now. None for a heap that is somebody's as a whole:
     /// that stays for good.
     shows: Vec<Vec<Place>>,
+    /// What lies in it is moving out, and nobody gets a place in it ([`close_up`]); and the frame until which that is not tried.
+    closing: bool,
+    left_alone: u64,
 }
 
 impl Tiles {
     fn whole(heap: Heap) -> Tiles {
-        Tiles { heap: Some(heap), used: 0, queued: 0, shows: Vec::new() }
+        Tiles { heap: Some(heap), used: 0, queued: 0, shows: Vec::new(), closing: false, left_alone: 0 }
     }
     fn dealt(heap: Heap) -> Tiles {
         let tiles = (heap.bytes / GRANULE) as usize;
-        Tiles { heap: Some(heap), used: 0, queued: 0, shows: vec![Vec::new(); tiles] }
+        Tiles { heap: Some(heap), used: 0, queued: 0, shows: vec![Vec::new(); tiles], closing: false, left_alone: 0 }
     }
     fn emptied(&mut self, now: u64, n: u32) -> (u64, u32, Instant) {
         self.queued += 1;
@@ -442,6 +485,8 @@ struct Part {
     shown_at: Box<[AtomicU16]>,
     /// How often each granule was written, or got other memory.
     written: Box<[AtomicU32]>,
+    /// The frame in which somebody last said that the card writes there, and one ([`Space::card_writes`]; 0: nobody did).
+    card_writes: Box<[AtomicU32]>,
     /// The second address of each granule for itself, as [`Second::of`] has it (its number and one; 0: none).
     second: Box<[AtomicU32]>,
 }
@@ -537,6 +582,10 @@ pub(crate) struct Space {
     /// Runs of pages that come and go.
     lent: lent::Lent,
     backing: Mutex<Backing>,
+    /// Whoever reads or writes a granule's memory has this to read: nobody does while it changes ([`close_up`]). (In front of `backing`.)
+    writing: RwLock<()>,
+    copier: Mutex<Option<close_up::Copier>>,
+    closes: close_up::Counts,
     mapper: Arc<Mapper>,
     /// The processor cannot write the card's memory in place: what it writes goes by copies ([`Mapper::carry`]).
     copies: bool,
@@ -749,8 +798,8 @@ impl Backing {
         }
     }
 
-    /// The next granule nobody has held for [`FRAMES`] frames, since it was left for the last time.
-    fn over(&mut self, now: u64) -> Option<u64> {
+    /// The next granule nobody has held for [`FRAMES`] frames, since it was left for the last time, and when that was.
+    fn over(&mut self, now: u64) -> Option<(u64, u64)> {
         while let Some(&(since, g)) = self.leaving.front()
             && since + FRAMES <= now
         {
@@ -761,7 +810,7 @@ impl Backing {
             self.left.remove(&g);
             // (Held again since: it leaves another time.)
             if !self.held.contains_key(&g) {
-                return Some(g);
+                return Some((g, since));
             }
         }
         None
@@ -865,6 +914,9 @@ impl Space {
                 open: BTreeMap::new(),
                 closed: VecDeque::new(),
             }),
+            writing: RwLock::new(()),
+            copier: Mutex::default(),
+            closes: close_up::Counts::default(),
             mapper: if copies { Mapper::with_copies(device) } else { Mapper::new(device) }?,
             copies,
             one: !copies && crate::panels::on_mac(),
@@ -905,6 +957,7 @@ impl Space {
                 also_before: (0..PER).map(|_| AtomicBool::new(false)).collect(),
                 shown_at: (0..PER).map(|_| AtomicU16::new(0)).collect(),
                 written: (0..PER).map(|_| AtomicU32::new(0)).collect(),
+                card_writes: (0..PER).map(|_| AtomicU32::new(0)).collect(),
                 second: (0..PER).map(|_| AtomicU32::new(0)).collect(),
             })
         })
@@ -1524,6 +1577,18 @@ impl Space {
         address < SPAN && self.shown(address).is_some()
     }
 
+    /// The card sees the title's own memory in some of the 64 KiB these bytes touch.
+    pub(super) fn any_shown(&self, address: u64, len: u64) -> bool {
+        Self::holds(address, len) && Self::touched(address, len).any(|(g, _)| self.shown_at(g) != 0)
+    }
+
+    /// Nothing is mapped where the card finds these bytes, not even what a buffer left behind that is gone ([`Self::frame`]): they read as noughts.
+    pub(super) fn shows_nothing(&self, address: u64, len: u64) -> bool {
+        let (b, own) = (self.lock(), address / STEP);
+        let there = |g: u64| b.shown.contains_key(&(own as u32, 0, (g - own * PER) as u32)) || self.seen_earlier(g).next().is_some();
+        Self::holds(address, len) && !Self::touched(address, len).any(|(g, _)| there(g))
+    }
+
     /// `asks`: who, for the log.
     fn show_locked(&self, b: &mut Backing, address: u64, len: u64, asks: &dyn std::fmt::Debug) -> Result<(), String> {
         let end = address + len.max(1);
@@ -1894,21 +1959,25 @@ impl Space {
         let now = self.frame.fetch_add(1, Relaxed) + 1;
         let mut b = self.lock();
         b.taken.comes_to(now);
-        while let Some(g) = b.over(now) {
+        while let Some((g, since)) = b.over(now) {
+            self.card_wrote(g, since);
             if let Some(tile) = b.places.remove(&g) {
                 if b.copied.remove(&g) {
                     self.any_copied.store(!b.copied.is_empty(), Release);
                 }
                 let heap = &mut b.heaps[tile.0 as usize];
                 heap.used -= 1;
-                if heap.used == 0 {
+                let closing = heap.closing;
+                if heap.used == 0 && !closing {
                     let entry = heap.emptied(now, tile.0);
                     b.empty.push_back(entry);
                 }
                 // Its old place in the window still shows the tile until the address is used again: nothing reads there.
                 self.set_granule(g, 0);
                 self.set_also_before(g, false);
-                b.free_as(tile.0).insert(tile);
+                if !closing {
+                    b.free_as(tile.0).insert(tile);
+                }
                 if let Some(second) = &mut b.second {
                     if let Some(p) = self.part(g / PER) {
                         p.second[(g % PER) as usize].store(0, Release);
@@ -2608,7 +2677,7 @@ impl Space {
                 if properties.MemoryPoolPreference == D3D12_MEMORY_POOL_L0 { "beside the card" } else { "on the card" }
             )));
             if properties.MemoryPoolPreference != D3D12_MEMORY_POOL_L0 {
-                card::stays(&self.device, &heap, false);
+                card::stays(&self.device, &heap, super::stale::buffers_go_last());
             }
             self.device
                 .CreatePlacedResource(&heap, 0, &buffer_desc(bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS), D3D12_RESOURCE_STATE_COMMON, None, &mut whole)
@@ -2659,6 +2728,7 @@ impl Space {
         while done < len {
             let at = address + done;
             let n = (GRANULE - at % GRANULE).min(len - done);
+            let _stays = self.writing.read();
             let Some(from) = self.pointer(at) else {
                 // (The engine writes its buffers in its own memory, from where they were copied.)
                 // SAFETY: the caller's room.
@@ -2669,7 +2739,7 @@ impl Space {
                 continue;
             };
             // SAFETY: inside one granule, which has memory; the caller's for the other side.
-            unsafe { std::ptr::copy_nonoverlapping(from, to.add(done as usize), n as usize) };
+            unsafe { copy_from_card(from, to.add(done as usize), n as usize) };
             done += n;
         }
         true
@@ -2687,6 +2757,7 @@ impl Space {
             let mut n = (GRANULE - at % GRANULE).min(len - done);
             // SAFETY: `n` bytes stay in the granule; the source is the caller's.
             let from = unsafe { from.add(done as usize) };
+            let _stays = self.writing.read();
             if self.pointer(at).is_none() && !self.unseen(at) {
                 // (It begins in the title's memory, and nobody asked for the rest of it there.)
                 self.back(at, n)?;
@@ -2792,6 +2863,7 @@ impl Space {
             + &self.mapper.line()
             + &if self.copies { format!(", {} of their writes from other memory; {} MiB beside the card in place of its own", c.from_elsewhere.load(Relaxed), mib(&c.beside)) } else { String::new() }
             + &cvv::left(&self.device).map_or_else(String::new, |(all, free)| format!("; NVIDIA's driver shows the processor {} MiB of the card's memory, {} of them free", all >> 20, free >> 20))
+            + &self.closed_up()
     }
 }
 
@@ -2880,6 +2952,24 @@ mod tests {
         assert_eq!(shared(from - GRANULE, from + GRANULE), GRANULE);
         assert_eq!(shared(to - GRANULE, to + GRANULE), GRANULE);
         assert_eq!(shared(from - GRANULE, to + GRANULE), 32 * GRANULE);
+    }
+
+    #[test]
+    fn what_streams_is_the_same_bytes_from_every_place_to_every_place() {
+        const AROUND: u8 = 0xa5;
+        let have: Vec<u8> = (0..4096u32 + 192).map(|i| (i.wrapping_mul(31) >> 3) as u8).collect();
+        let mut got = vec![AROUND; have.len()];
+        for n in [0, 1, 31, 32, 127, 128, 129, 255, 256, 4096 + 17] {
+            for from in 0..64 {
+                for to in [32, 32 + from, 32 + (from + 13) % 64] {
+                    got.fill(AROUND);
+                    // SAFETY: both stretches lie inside their vectors.
+                    unsafe { copy_from_card(have.as_ptr().add(from), got.as_mut_ptr().add(to), n) };
+                    assert!(got[to..to + n] == have[from..from + n], "{n} bytes from {from} to {to}");
+                    assert!(got[..to].iter().chain(&got[to + n..]).all(|&b| b == AROUND), "{n} bytes from {from} to {to}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -4706,13 +4796,13 @@ mod tests {
         b.held.insert(7, 1);
         b.let_go(7, 14);
         assert_eq!((b.over(10 + FRAMES), b.over(14 + FRAMES - 1)), (None, None));
-        assert_eq!((b.over(14 + FRAMES), b.over(100)), (Some(7), None));
+        assert_eq!((b.over(14 + FRAMES), b.over(100)), (Some((7, 14)), None));
         // Twice in one frame: once.
         for _ in 0..2 {
             b.held.insert(8, 1);
             b.let_go(8, 110);
         }
-        assert_eq!((b.over(110 + FRAMES), b.over(110 + FRAMES)), (Some(8), None));
+        assert_eq!((b.over(110 + FRAMES), b.over(110 + FRAMES)), (Some((8, 110)), None));
         assert!(b.leaving.is_empty() && b.left.is_empty());
     }
 

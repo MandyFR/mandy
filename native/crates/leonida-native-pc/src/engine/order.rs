@@ -358,8 +358,7 @@ pub(crate) fn above_the_rest() -> THREAD_PRIORITY {
 
 /// Whether who records a short job is raised too.
 fn short_too() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::render::stays_on("LEONIDA_NATIVE_JOB_SHORT_RAISED"))
+    crate::render::ab::ab_on!("LEONIDA_NATIVE_JOB_SHORT_RAISED")
 }
 
 /// The calling thread is raised from now on: above the engine's workers for a `long` job, for a short one to the rank they ask for. What it was before, if it

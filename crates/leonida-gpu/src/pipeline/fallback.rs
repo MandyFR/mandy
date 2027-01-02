@@ -89,7 +89,7 @@ pub enum Standing {
     /// It is made as any other: the precompile made it with the programs it has now.
     Clear,
     /// It ended a process once: not in the game before the next precompile has made it again.
-    Suspect,
+    Doubted,
     /// Out for good.
     Out,
     /// Its replacements are given up: it runs their programs' translations, in the game once the precompile has made it
@@ -113,7 +113,7 @@ impl Ends {
         } else if self.twice && !(on && self.translated_once) {
             Standing::Out
         } else {
-            Standing::Suspect
+            Standing::Doubted
         }
     }
 
@@ -176,10 +176,10 @@ mod tests {
     fn a_replacement_given_up_gives_way_to_its_translation() {
         use Standing::*;
         let to_try = Translated { proven: false };
-        assert_eq!(stands(&[CRASH], true), (Suspect, Suspect), "it may have been ended from outside");
+        assert_eq!(stands(&[CRASH], true), (Doubted, Doubted), "it may have been ended from outside");
         assert_eq!(stands(&[CRASH, CRASH_TWICE], true), (to_try, Out));
-        assert_eq!(stands(&[HUNG], true), (to_try, Suspect), "nobody else's doing");
-        assert_eq!(stands(&["took 6.1 GB of memory (9.0 GB of RAM and 12.0 GB of commit left)"], true), (to_try, Suspect));
+        assert_eq!(stands(&[HUNG], true), (to_try, Doubted), "nobody else's doing");
+        assert_eq!(stands(&["took 6.1 GB of memory (9.0 GB of RAM and 12.0 GB of commit left)"], true), (to_try, Doubted));
         assert_eq!(stands(&[HUNG, "hung for 180 s (twice)"], true), (to_try, Out), "as 2.2.1 wrote it");
         assert_eq!(stands(&[HUNG, MADE], true), (Translated { proven: true }, Clear));
         // The line of a first end goes once it is made.
@@ -190,10 +190,10 @@ mod tests {
     #[test]
     fn a_translation_that_ends_its_process_twice_is_out_for_good() {
         use Standing::*;
-        assert_eq!(stands(&[HUNG, OWN_ONCE], true), (Translated { proven: false }, Suspect));
+        assert_eq!(stands(&[HUNG, OWN_ONCE], true), (Translated { proven: false }, Doubted));
         assert_eq!(stands(&[HUNG, OWN_ONCE, OWN_TWICE], true), (Out, Out));
         // Made once, and it ends a process since (`--again`): not in the game before it is made again.
-        assert_eq!(stands(&[MADE, OWN_ONCE], true), (Translated { proven: false }, Suspect));
+        assert_eq!(stands(&[MADE, OWN_ONCE], true), (Translated { proven: false }, Doubted));
         assert_eq!(stands(&[MADE, OWN_ONCE, OWN_TWICE], true), (Out, Out));
     }
 
@@ -201,11 +201,11 @@ mod tests {
     fn switched_off_a_listed_pipeline_is_kept_out_as_before() {
         use Standing::*;
         for (whys, then) in [
-            (&[CRASH][..], Suspect),
-            (&[HUNG], Suspect),
+            (&[CRASH][..], Doubted),
+            (&[HUNG], Doubted),
             (&[HUNG, CRASH_TWICE], Out),
             // (The replacement is tried again, as an earlier version does with this line.)
-            (&[MADE], Suspect),
+            (&[MADE], Doubted),
             (&[CRASH_TWICE, MADE], Out),
         ] {
             assert_eq!(stands(whys, false), (then, then), "{whys:?}");
@@ -218,7 +218,7 @@ mod tests {
         assert!(read(&line("fp=00000000000000bb "), Some(NOW)).is_empty());
         let none = line("");
         let none_named = read(&none, Some(NOW));
-        assert_eq!(none_named[KEY].standing(true, true), Standing::Suspect, "up to 2.1.4: with its replacement again");
+        assert_eq!(none_named[KEY].standing(true, true), Standing::Doubted, "up to 2.1.4: with its replacement again");
         assert_eq!(read(&line(""), None)[KEY].standing(true, true), Standing::Translated { proven: false });
         assert!(read("# a comment\n\n", Some(NOW)).is_empty());
     }

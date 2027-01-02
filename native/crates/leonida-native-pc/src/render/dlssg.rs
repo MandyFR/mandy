@@ -94,6 +94,7 @@ impl Feature {
             return Err(format!("no parameters ({said:#x})"));
         }
         let map = Map(params);
+        super::dlss_memory::give(map);
         for (name, value) in [
             (c"CreationNodeMask", 1),
             (c"VisibilityNodeMask", 1),

@@ -15,7 +15,7 @@ use crate::updater;
 
 const MAX_METADATA_BYTES: u64 = 2 * 1024 * 1024;
 const INVALID: &str =
-    "Use owner/repo or an HTTPS repository URL on github.com or codeberg.org.";
+    "Use owner/repo or an HTTPS repository URL on github.com, codeberg.org or git.gtahub.st.";
 const MALFORMED: &str = "Invalid release metadata.";
 const UNREACHABLE: &str = "Cannot reach the repository host.";
 const TIMEOUT: &str = "Connection timed out.";
@@ -71,9 +71,11 @@ fn repository(input: &str) -> Result<Repository> {
                     "application/vnd.github+json",
                 )
             }
-            "codeberg.org" => {
+            // (Two forges of the same make.)
+            "codeberg.org" | "git.gtahub.st" => {
                 ensure!(owner.bytes().any(|c| c.is_ascii_alphanumeric()), INVALID);
-                (format!("https://{host}/{repo}"), "https://codeberg.org/api/v1/repos", "application/json")
+                let api = if host == "codeberg.org" { "https://codeberg.org/api/v1/repos" } else { "https://git.gtahub.st/api/v1/repos" };
+                (format!("https://{host}/{repo}"), api, "application/json")
             }
             _ => anyhow::bail!(INVALID),
         };
@@ -246,7 +248,7 @@ mod tests {
 
     #[test]
     fn normalizes_only_supported_origins_and_revalidates_stored_links() {
-        for host in ["codeberg.org"] {
+        for host in ["codeberg.org", "git.gtahub.st"] {
             let url = format!("https://{host}/my_team/mod.v2");
             let normalized = normalize_repo(&format!("{url}.git/")).unwrap();
             assert_eq!(normalized, url);

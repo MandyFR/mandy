@@ -358,6 +358,8 @@ export interface Hardware {
   os: string
   /** The display driver's version (NVIDIA's own numbering on NVIDIA cards). */
   driver?: string | null
+  /** Resizable BAR (rebar.rs): `never` is a card made before it; none for a card nothing is known of. */
+  rebar?: 'on' | 'old-windows' | 'off' | 'never' | 'unknown' | null
 }
 
 /** The launcher's record of the last runs (launcher-stats.json, stats.rs): Unix times in seconds. */

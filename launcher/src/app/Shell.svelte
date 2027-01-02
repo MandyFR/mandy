@@ -6,6 +6,7 @@
   import { provideNavigate, provideStores } from '../lib/state/context'
   import { sayCounted } from '../lib/state/countSaid'
   import { sayHdrLeftOff } from '../lib/state/hdrLeftOff'
+  import { sayRebar } from '../lib/state/rebarSaid'
   import type { Stores } from '../lib/state/stores'
   import { zoomFor } from '../lib/state/zoom'
   import { dueNews, latestNews, type News } from '../lib/news'
@@ -133,6 +134,16 @@
     if (stores.screen === 'first-run') return
     countSaid = true
     untrack(() => sayCounted(stores))
+  })
+
+  // A card without Resizable BAR, or with it off: said once, never over the first steps.
+  let rebarSaid = false
+  $effect(() => {
+    if (rebarSaid || introing || stores.selfInstall.shown || stores.screen === 'first-run') return
+    const hardware = stores.hardware.current
+    if (!hardware) return
+    rebarSaid = true
+    untrack(() => sayRebar({ hardware, notices: stores.notices, open: () => navigate('setup') }))
   })
 
   // The start after an install removes the old copy (or says what to delete by hand).

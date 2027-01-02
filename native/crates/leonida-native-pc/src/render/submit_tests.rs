@@ -1372,3 +1372,37 @@ fn a_heap_of_views_waits_for_both_queues() {
     assert_eq!(lock(&b.s.pairs).iter().filter(|p| p.begun).count(), 0);
     b.quiet();
 }
+
+/// Between two lists: no list without a signal behind it, and no queue that stands for a word nobody has the card say yet.
+#[test]
+fn a_moment_between_two_lists_is_one_on_every_queue() {
+    let Some(b) = Bench::new() else { return };
+    b.put(&[9, 0, 0]);
+    let done: [Arc<Word>; 2] = Default::default();
+    let between = || {
+        let mut all = None;
+        let was = b.s.between(&mut |behind| all = Some(behind.iter().map(|(_, value)| *value).collect::<Vec<_>>()));
+        assert_eq!(was, all.is_some());
+        all
+    };
+    assert_eq!(between(), Some(vec![]), "nothing was given yet");
+    b.s.go(0, vec![b.copy(false, 0, 1)]);
+    assert_eq!(between(), None, "a list without a signal");
+    b.s.signal(0, &done[0], 1);
+    assert_eq!(between(), Some(vec![1]));
+    // The queue for dispatches waits for a word. Only when the other is told to write it, it is sure to come.
+    let word = AtomicU64::new(0);
+    let at = word.as_ptr() as u64;
+    b.s.go(1, vec![Order::Wait { address: at, value: 3 }, b.copy(true, 1, 2)]);
+    b.s.signal(1, &done[1], 1);
+    assert_eq!(between(), None, "nobody has it said");
+    b.s.go(0, vec![Order::Write { address: at, value: 2 }]);
+    b.s.signal(0, &done[0], 2);
+    assert_eq!(between(), None, "less than it waits for");
+    b.s.go(0, vec![Order::Write { address: at, value: 3 }]);
+    b.s.signal(0, &done[0], 3);
+    assert_eq!(between(), Some(vec![3, 1]));
+    b.until("both", || done[0].now() == 3 && done[1].now() == 1);
+    assert_eq!((between(), b.has(3)), (Some(vec![3, 1]), vec![9; 3]));
+    b.quiet();
+}

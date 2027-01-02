@@ -444,14 +444,15 @@ impl Stage {
     }
 
     /// Records it into `list`, the engine's textures at home: the picture for FSR in place of the engine's, at home too. `None`: the engine's own stays.
-    pub(in super::super) fn record(&mut self, device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, found: &rr::Found, color: &Tex, said: &Said, frame: u64) -> Option<ID3D12Resource> {
+    /// (The picture comes with the same without broken points, `clean.rs`, at home too: what is made here of a broken one is as broken.)
+    pub(in super::super) fn record(&mut self, device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, found: &rr::Found, (color, sound): (&Tex, Option<&ID3D12Resource>), said: &Said, frame: u64) -> Option<ID3D12Resource> {
         let before = self.before.take();
         let made = self.made.as_mut().filter(|made| made.size == said.render)?;
         let mut go = || {
             let as_it_is = |t: &Tex, what: &str| t.view_format(0, false, 0).map(|f| plain(DXGI_FORMAT(f as i32))).ok_or_else(|| format!("{what} cannot be read"));
             let (depth, vectors) = found.depth_and_vectors();
             let pictures = [
-                Some((&color.resource, as_it_is(color, "the picture")?)),
+                Some((sound.unwrap_or(&color.resource), as_it_is(color, "the picture")?)),
                 Some((&depth.resource, as_it_is(depth, "depth")?)),
                 Some((&vectors.resource, as_it_is(vectors, "movement")?)),
             ];
