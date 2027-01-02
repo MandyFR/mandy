@@ -131,6 +131,7 @@ fn a_triangles_corners_are_taken_out_of_the_word_that_was_read() {
         }
         corners.map(|corner| s.m.select(b, gone, none, corner)).to_vec()
     });
+    let _once = crate::emit::DoneOnce::here();
     m.optimise_lean_parts(crate::emit::lean_part::USUAL);
     m.well_formed().unwrap();
     // (Two shifts, three masks and one for the count; three questions and two joins; three choices.)

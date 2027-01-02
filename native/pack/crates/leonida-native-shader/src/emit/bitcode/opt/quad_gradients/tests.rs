@@ -1,7 +1,14 @@
 //! Reads behind a branch, in programs written by hand.
 use super::*;
-use crate::emit::TEST_LAYER_GRADIENTS;
+use crate::emit::{DoneOnce, TEST_LAYER_GRADIENTS, changes_once};
 use crate::emit::shader::Shader;
+
+/// As a player has it, each read asking the card for itself, and with what `LEONIDA_NATIVE_SHADER_CHANGES_ONCE` asks once.
+fn both_ways(holds: fn()) {
+    holds();
+    let _once = DoneOnce::here();
+    holds();
+}
 
 /// A pixel program under construction: four inputs of its pixel, a view, a sampler.
 struct Made {
@@ -136,7 +143,9 @@ impl Made {
         let block = self.block_of(read);
         let made = (0..width).map(|k| {
             let mut gradient = args[10 + 3 * way + k];
-            if let V::Const(_) = gradient {
+            if let V::Const(_) = gradient
+                && changes_once()
+            {
                 return gradient;
             }
             // (a bias multiplies them)
@@ -147,6 +156,7 @@ impl Made {
             }
             // (the coordinate's own, taken above: nothing to choose)
             let Op::Select(any, card, made) = self.op(gradient) else {
+                assert!(changes_once(), "no choice");
                 assert_eq!(self.change(gradient, way).0, args[COORDINATES + k]);
                 return gradient;
             };
@@ -159,9 +169,10 @@ impl Made {
             while let Some(v) = left.pop() {
                 match self.op(v) {
                     Op::Bin(Bin::Or, a, b) => left.extend([a, b]),
-                    Op::Cmp(pred::NE, a, b) if number(b) == Some(0) => left.push(a),
-                    Op::Bin(Bin::And, a, b) if number(b) == Some(0x7fff_ffff) => left.push(a),
-                    Op::Cast(Cast::Bitcast, a) => asked.push(a),
+                    Op::Cmp(pred::UNE, a, b) if !changes_once() && self.s.m.float_k(b) == Some(0.0) => asked.push(a),
+                    Op::Cmp(pred::NE, a, b) if changes_once() && number(b) == Some(0) => left.push(a),
+                    Op::Bin(Bin::And, a, b) if changes_once() && number(b) == Some(0x7fff_ffff) => left.push(a),
+                    Op::Cast(Cast::Bitcast, a) if changes_once() => asked.push(a),
                     other => panic!("{other:?}"),
                 }
             }
@@ -196,6 +207,10 @@ impl Made {
 /// weight decides, each reading at the pair a pixel's own test picks and at a multiple of it.
 #[test]
 fn layers_read_with_changes_made_where_their_coordinates_join() {
+    both_ways(layers_join);
+}
+
+fn layers_join() {
     let mut p = Made::new(2);
     let entry = p.s.entry;
     let [x, y, z, w] = p.input;
@@ -234,10 +249,11 @@ fn layers_read_with_changes_made_where_their_coordinates_join() {
     p.end(at, sum);
     assert_eq!(p.s.m.layer_gradients(), 8);
     assert_eq!(p.s.m.well_formed(), Ok(()));
-    // Four values of three pixels: taken where the first layer's branch is decided, and there for all layers behind it.
-    assert_eq!(p.calls("dx.op.quadReadLaneAt.f32"), 12);
-    let above = reads[0].1;
-    for (arm, _, own, far) in reads {
+    // Four values of three pixels: taken where each layer's branch is decided, or once, where the first one's is, for all layers behind it.
+    assert_eq!(p.calls("dx.op.quadReadLaneAt.f32"), if changes_once() { 12 } else { 48 });
+    let first = reads[0].1;
+    for (arm, above, own, far) in reads {
+        let above = if changes_once() { first } else { above };
         assert_eq!((p.block_of(own), p.block_of(far)), (Some(arm), Some(arm)));
         for way in 0..2 {
             let changes = p.gradients(own, way, 2);
@@ -265,6 +281,10 @@ fn layers_read_with_changes_made_where_their_coordinates_join() {
 /// Every step from coordinates above to one behind the branch, and what is not a step.
 #[test]
 fn changes_follow_the_steps_that_made_the_coordinate() {
+    both_ways(changes_follow);
+}
+
+fn changes_follow() {
     let mut p = Made::new(2);
     let entry = p.s.entry;
     let [x, y, z, w] = p.input;
@@ -348,8 +368,10 @@ fn changes_follow_the_steps_that_made_the_coordinate() {
         assert_eq!((of(g[0]), g[1]), (x, zero));
     }
     let (_, args) = p.call(third);
-    assert_eq!([args[11], args[14]], [zero; 2]);
-    for v in [args[10], args[13]] {
+    if changes_once() {
+        assert_eq!([args[11], args[14]], [zero; 2]);
+    }
+    for v in if changes_once() { vec![args[10], args[13]] } else { [&args[10..12], &args[13..15]].concat() } {
         let Op::Bin(Bin::Mul, _, by) = p.op(v) else {
             panic!("no bias")
         };
@@ -514,6 +536,10 @@ fn texel(p: &mut Made, block: usize, at: [V; 2]) -> V {
 /// card has none, and the card's where it has some, which is where the quad is whole.
 #[test]
 fn a_factor_of_the_pixels_own_counts_where_the_card_has_no_changes() {
+    both_ways(a_factor_counts);
+}
+
+fn a_factor_counts() {
     let mut p = Made::new(2);
     let entry = p.s.entry;
     let [x, y, z, _] = p.input;
@@ -542,6 +568,10 @@ fn a_factor_of_the_pixels_own_counts_where_the_card_has_no_changes() {
 /// A coordinate a loop moves by texels of its own: its change joins as it does.
 #[test]
 fn a_coordinate_a_loop_makes_changes_as_the_loop_goes() {
+    both_ways(a_loop_goes);
+}
+
+fn a_loop_goes() {
     let mut p = Made::new(2);
     let entry = p.s.entry;
     let [x, y, z, w] = p.input;
@@ -583,6 +613,10 @@ fn a_coordinate_a_loop_makes_changes_as_the_loop_goes() {
 /// A choice joined inside the branch: the changes join as it does.
 #[test]
 fn the_changes_of_a_choice_behind_the_branch_join_as_it_does() {
+    both_ways(a_choice_joins);
+}
+
+fn a_choice_joins() {
     let mut p = Made::new(7);
     let entry = p.s.entry;
     let [x, y, z, w] = p.input;
@@ -623,6 +657,7 @@ fn the_changes_of_a_choice_behind_the_branch_join_as_it_does() {
 /// it once.
 #[test]
 fn what_the_card_would_say_the_same_of_is_not_asked() {
+    let _once = DoneOnce::here();
     let of = |within: bool| {
         let mut p = Made::new(2);
         let entry = p.s.entry;

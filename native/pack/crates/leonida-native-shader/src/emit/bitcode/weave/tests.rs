@@ -278,6 +278,7 @@ fn asked_twice(seed: u64, more: u32) -> Module {
 /// What is handed on is the same, and a vertex waits for no triangle.
 #[test]
 fn random_mesh_programs_that_ask_twice_hand_on_the_same() {
+    let _once = crate::emit::DoneOnce::here();
     // (Where there may be no vertex at all, the two questions are two.)
     let mut joins = [[0; 2]; 2];
     for seed in 1..=150u64 {
