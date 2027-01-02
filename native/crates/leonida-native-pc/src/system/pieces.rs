@@ -175,6 +175,20 @@ pub(crate) fn around(address: usize) -> Option<Piece> {
     pieces.range(..=address).next_back().map(|(_, piece)| piece).filter(|piece| address < piece.to).cloned()
 }
 
+/// Whether all of these bytes lie in pieces, one behind the other.
+pub(crate) fn hold(address: usize, bytes: usize) -> bool {
+    let pieces = PIECES.read().unwrap_or_else(PoisonError::into_inner);
+    let Some(to) = address.checked_add(bytes) else { return false };
+    let mut from = address;
+    while from < to {
+        match pieces.range(..=from).next_back().filter(|(_, piece)| from < piece.to) {
+            Some((_, piece)) => from = piece.to,
+            None => return false,
+        }
+    }
+    true
+}
+
 /// New memory in one piece, whole pages of 64 KiB. Its addresses begin on `align` (0: on such a page).
 pub(crate) fn new(bytes: usize, align: usize) -> Option<usize> {
     let bytes = bytes.next_multiple_of(PAGE);

@@ -541,6 +541,7 @@ impl Recorder {
                 return self.r.why("light estimate: no bytes where the engine measures light");
             };
             let count = ctx!(self, pipe.values().1, u32).min(u32::try_from(bytes / MEASURED).unwrap_or(u32::MAX));
+            self.r.space.card_writes(address, bytes);
             let at = self.r.space.va(address);
             let Some(p) = self.passes().filter(|_| count != 0 && at != 0) else { return };
             let words = [(share * MEASURED_TIMES).to_bits(), part_measured(crate::engine::hour::now()).to_bits(), 0, 0, count, 0];
