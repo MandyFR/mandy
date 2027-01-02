@@ -244,7 +244,12 @@ impl Views {
     /// The heaps every list of ours has: again, where somebody else may have set his.
     pub(in crate::render) fn set_heaps(&self, list: &ID3D12GraphicsCommandList7, heap: &Visible) {
         // SAFETY: an open list; whoever records it holds the one heap ([`Bound`]), and the other stays as long as we do.
-        unsafe { list.SetDescriptorHeaps(&[Some(heap.heap.heap.clone()), Some(self.samplers.heap.clone())]) };
+        unsafe { list.SetDescriptorHeaps(&self.both(heap)) };
+    }
+
+    /// Both heaps a list with this one has.
+    pub(in crate::render) fn both(&self, heap: &Visible) -> [Option<ID3D12DescriptorHeap>; 2] {
+        [Some(heap.heap.heap.clone()), Some(self.samplers.heap.clone())]
     }
 
     /// A block of the ring for lists with this heap ([`Blocks::free`]).

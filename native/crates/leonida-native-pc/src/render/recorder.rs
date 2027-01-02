@@ -2160,7 +2160,7 @@ impl Recorder {
         super::taken_in::called(began, &|| self.program.as_ref().map(|(_, p)| p.names()).unwrap_or_default());
         if kind == 2 && super::taken_in::says_too() {
             let set = &self.sets[1];
-            super::taken_in::said(self.state, || super::taken_in::Said::new(r.views.heaps(), set.signature, (set.valid, set.kinds, set.values), (set.blocks, set.words)));
+            super::taken_in::said(self.state, || super::taken_in::Said::new(r.views.both(&self.heap), set.signature, (set.valid, set.kinds, set.values), (set.blocks, set.words)));
         }
         self.tally.indirect += 1;
         true
