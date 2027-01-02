@@ -738,7 +738,7 @@ fn ensure_with(game: &Path, list: &Path, steps: &mut impl Steps) {
         steps.before(&pipelines, &id);
     }
     let made = steps.make(from);
-    // Where there was no memory for a suspect alone, a list that was to be made is made, as with one that crashed in it. Behind a made one that counts like any
+    // Where there was no memory for a doubted one alone, a list that was to be made is made, as with one that crashed in it. Behind a made one that counts like any
     // other start without memory: each would try it again, and each would be noted as gone well.
     let only_suspects = |e: &anyhow::Error| e.downcast_ref().is_some_and(|short: &Short| short.suspects);
     let made = made.or_else(|e| if due == Due::Make && only_suspects(&e) { Ok(()) } else { Err(e) });
@@ -844,7 +844,7 @@ fn suspects_due(pipelines: &Path, fingerprint: &str) -> Option<usize> {
 /// learned pipeline's line is not counted (no precompile makes it, nor takes the line out, `warm::settle_strikes`:
 /// counted, every start would be due).
 fn suspects_due_with(pipelines: &Path, fingerprint: &str, learn: bool) -> Option<usize> {
-    // (Review I3: not left out once marked made. A precompile stopped after it made a suspect, before its tidy, left
+    // (Review I3: not left out once marked made. A precompile stopped after it made a doubted one, before its tidy, left
     // the line, which the game still reads: the next start's precompile makes it once more and takes the line out.)
     Some(suspects_of(pipelines, fingerprint, learn).len()).filter(|n| *n > 0)
 }
@@ -854,7 +854,7 @@ fn suspects_of(pipelines: &Path, fingerprint: &str, learn: bool) -> Vec<String> 
     use leonida_hle::known_pipelines as known;
     let Ok(text) = std::fs::read_to_string(pipelines.join(known::BAD_FILE)) else { return Vec::new() };
     let bad_fp = known::bad_fp_on().then_some(fingerprint);
-    let mut suspects = crate::warm::strikes(pipelines, &text, bad_fp).suspect;
+    let mut suspects = crate::warm::strikes(pipelines, &text, bad_fp).doubted;
     if !learn && !suspects.is_empty() {
         let learned = keys_from(&std::fs::read(pipelines.join(LEARNED)).unwrap_or_default(), 0);
         for key in &learned {
@@ -1665,7 +1665,7 @@ mod tests {
     /// interrupt's line alone.
     #[test]
     fn a_pipeline_that_ended_a_process_once_makes_the_start_due() {
-        let dir = met_dir("suspect");
+        let dir = met_dir("doubted");
         let (fp, a, b) = ("00000000000000aa", "ab".repeat(16), "cd".repeat(16));
         assert_eq!(suspects_due(&dir, fp), None, "no file");
         let bad = dir.join("warm-bad.txt");
@@ -1686,7 +1686,7 @@ mod tests {
         // Put out by a version that did not note its driver and translation (up to 2.1.4): one more try.
         std::fs::write(&bad, twice("")).unwrap();
         assert_eq!(suspects_due(&dir, fp), Some(2), "an earlier version's, tried again");
-        // Review minors: a blank line is no suspect; with the learned list left out, a learned pipeline's line is not
+        // Review minors: a blank line is no doubted one; with the learned list left out, a learned pipeline's line is not
         // counted (nothing would take it out), with it in, it is.
         std::fs::write(&bad, "\n\n").unwrap();
         assert_eq!(suspects_due(&dir, fp), None, "blank lines");
@@ -1700,14 +1700,14 @@ mod tests {
     }
 
     /// Leonida (this base, review I2/I3/F2): a start with the list made and nothing met is due while `warm-bad.txt`
-    /// holds a suspect, even one marked made (a precompile stopped before its tidy), and says it as pipelines met not
-    /// made yet; once the suspect is marked out for good, nothing is due.
+    /// holds a doubted one, even one marked made (a precompile stopped before its tidy), and says it as pipelines met not
+    /// made yet; once the doubted one is marked out for good, nothing is due.
     #[test]
     fn a_start_with_a_suspect_left_makes_the_list_again() {
-        let root = sides_root("suspect");
-        let text = side_output(&root, "suspect", "suspect", &[]);
+        let root = sides_root("doubted");
+        let text = side_output(&root, "doubted", "doubted", &[]);
         let _ = std::fs::remove_dir_all(&root);
-        let said = text.lines().find_map(|l| l.strip_prefix("suspect ")).unwrap_or_else(|| panic!("{text}"));
+        let said = text.lines().find_map(|l| l.strip_prefix("doubted ")).unwrap_or_else(|| panic!("{text}"));
         let made = "identity+locked+folder,make+locked+recipes";
         assert_eq!(said.trim(), format!("{made}|identity+locked+folder,kept,make+locked+recipes|identity+locked+folder,kept"));
         assert_eq!(text.lines().filter(|l| *l == format!("{MET_DUE}: 1")).count(), 1, "{text}");
@@ -2058,8 +2058,8 @@ mod tests {
     /// is not tried again, and each start tried it.)
     #[test]
     fn a_suspect_that_was_given_up_makes_no_start_due() {
-        let root = sides_root("left-suspect");
-        let said = side(&root, "left-suspect", "left-suspect", &[]);
+        let root = sides_root("left-doubted");
+        let said = side(&root, "left-doubted", "left-doubted", &[]);
         let _ = std::fs::remove_dir_all(&root);
         let (made, note) = said.split_once('#').unwrap();
         assert_eq!(made, "mmm-m", "{note}");
@@ -2683,7 +2683,7 @@ mod tests {
             println!("{what} {}", table(&root.join("title").join("title.exe"), &root.join("list.bin")));
             return;
         }
-        if ["left", "left-short", "left-suspect", "left-unplanned"].contains(&mode.as_str()) {
+        if ["left", "left-short", "left-doubted", "left-unplanned"].contains(&mode.as_str()) {
             // `ensure` for one id: the list is made; the game meets a pipeline, and the card is lost over it at two starts; a start with nothing new; the game
             // meets another, and both are made. What each start did, and the note.
             struct Left(bool, bool, Option<leonida_gpu::pipeline::unanswered::NoAnswer>);
@@ -2714,9 +2714,9 @@ mod tests {
             for start in 0..5 {
                 let bad = pipelines.join(leonida_hle::known_pipelines::BAD_FILE);
                 match start {
-                    1 if mode == "left-suspect" => std::fs::write(&bad, format!("{} exit code: 0xc0000005\n", "ab".repeat(16))).unwrap(),
+                    1 if mode == "left-doubted" => std::fs::write(&bad, format!("{} exit code: 0xc0000005\n", "ab".repeat(16))).unwrap(),
                     1 => meet(&pipelines, BOOK, &[0xab]),
-                    4 if mode == "left-suspect" => {
+                    4 if mode == "left-doubted" => {
                         meet(&pipelines, LEARNED, &[0xcd]);
                         std::fs::write(&bad, "").unwrap();
                     }
@@ -2856,9 +2856,9 @@ mod tests {
             println!("{what} {}#{note}", runs.join("|"));
             return;
         }
-        if mode == "suspect" {
+        if mode == "doubted" {
             // `ensure` with noted steps, three times for one fingerprint: a first start; after a precompile that left a
-            // suspect in `warm-bad.txt` (marked made: it was stopped before its tidy); after a second end marked it out.
+            // doubted in `warm-bad.txt` (marked made: it was stopped before its tidy); after a second end marked it out.
             let (game, list) = (root.join("title").join("title.exe"), root.join("list.bin"));
             let pipelines = note_path(&game).unwrap().parent().unwrap().to_path_buf();
             // (A translation and driver as the lines name them: a second end that names none is tried again.)
@@ -2971,7 +2971,7 @@ mod tests {
     enum End {
         Well,
         /// All is made but the pipeline that crashed once, for which there was no memory.
-        NoneForTheSuspect,
+        NoneForTheDoubted,
         /// No memory, and none was made, or one in twenty.
         NoGain,
         NoMemory,
@@ -2996,7 +2996,7 @@ mod tests {
 
     /// The pipeline the game met, and the one that crashed once.
     const MET: [u8; 1] = [0xab];
-    const SUSPECT: &str = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd";
+    const DOUBTED: &str = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd";
     const IDENTITY: &str = "00000000000000b1";
 
     impl Steps for Attempt {
@@ -3040,7 +3040,7 @@ mod tests {
                 std::fs::write(pipelines.join("kept"), "")?;
             }
             let bad = pipelines.join(leonida_hle::known_pipelines::BAD_FILE);
-            if matches!(self.end, End::Well | End::NoneForTheSuspect) {
+            if matches!(self.end, End::Well | End::NoneForTheDoubted) {
                 let met: String = MET.map(|key| format!("{key:02x}").repeat(16)).concat();
                 std::fs::write(pipelines.join("warm-done.txt"), format!("{} {met}\n", crate::warm::driver_mark(IDENTITY)))?;
             }
@@ -3054,7 +3054,7 @@ mod tests {
         {
             let short = |made, why| Short { unmade: 100 - made, planned: 100, made, why: Some(why), ..Short::default() };
             Err(match end {
-                End::NoneForTheSuspect if bad.exists() => Short { unmade: 1, planned: 1, suspects: true, ..short(0, NoMemory) },
+                End::NoneForTheDoubted if bad.exists() => Short { unmade: 1, planned: 1, suspects: true, ..short(0, NoMemory) },
                 End::NoGain => short(0, NoMemory),
                 End::NoMemory => short(5, NoMemory),
                 End::WentOn => short(50, CardLost),
@@ -3065,7 +3065,7 @@ mod tests {
                     crate::warm::note_interrupted(true);
                     return Ok(());
                 }
-                End::Well | End::NoneForTheSuspect | End::NoPlan => {
+                End::Well | End::NoneForTheDoubted | End::NoPlan => {
                     let _ = std::fs::remove_file(bad);
                     return Ok(());
                 }
@@ -3080,7 +3080,7 @@ mod tests {
     /// Every row of three ends in every state that is this process's, by `ensure`: how many there are, and what was wrong.
     fn table(game: &Path, list: &Path) -> String {
         use End::*;
-        let ends = [Well, NoneForTheSuspect, NoGain, NoMemory, WentOn, CardLost, NotKept, NoPlan, DriveFull, Stopped];
+        let ends = [Well, NoneForTheDoubted, NoGain, NoMemory, WentOn, CardLost, NotKept, NoPlan, DriveFull, Stopped];
         // (Made before or not, what was made still there, met another, one crashed once. Another card's: made for that one; some are there for this one, or none.)
         let states = [
             ("new", false, false, false, false),
@@ -3113,7 +3113,7 @@ mod tests {
                 meet(&pipelines, BOOK, &MET);
             }
             if crashed {
-                std::fs::write(pipelines.join(leonida_hle::known_pipelines::BAD_FILE), format!("{SUSPECT} fp={IDENTITY} exit code: 0xc0000005\n")).unwrap();
+                std::fs::write(pipelines.join(leonida_hle::known_pipelines::BAD_FILE), format!("{DOUBTED} fp={IDENTITY} exit code: 0xc0000005\n")).unwrap();
             }
             let start = |end, day| {
                 let mut attempt = Attempt { end, day, began: false, presented: false };
@@ -3138,7 +3138,7 @@ mod tests {
                 if !begins && is_made && !presented {
                     return Err(format!("start {nth}: the driver does not get what is made, {began}"));
                 }
-                is_made |= begins && matches!(end, Well | NoneForTheSuspect);
+                is_made |= begins && matches!(end, Well | NoneForTheDoubted);
                 if tally(&read(), &id).made != is_made {
                     return Err(format!("start {nth}: noted as made: {}, {began}", !is_made));
                 }
@@ -3274,7 +3274,7 @@ mod tests {
             let files = &mut self.world.files[self.world.card];
             let some = |more: usize| (*files + more).min(95).max(*files);
             *files = match self.end {
-                End::Well | End::NoneForTheSuspect => {
+                End::Well | End::NoneForTheDoubted => {
                     let keys = keys_from(&std::fs::read(pipelines.join(BOOK)).unwrap_or_default(), 0);
                     let marks: String = keys.iter().map(|key| format!("{} {key}\n", crate::warm::driver_mark(IDENTITY))).collect();
                     std::fs::write(pipelines.join("warm-done.txt"), marks)?;
@@ -3293,7 +3293,7 @@ mod tests {
     fn walks(game: &Path, list: &Path) -> String {
         use Before::*;
         use End::*;
-        let ends = [Well, Well, NoneForTheSuspect, NoGain, NoMemory, WentOn, CardLost, NotKept, NoPlan, DriveFull, Stopped, Stopped];
+        let ends = [Well, Well, NoneForTheDoubted, NoGain, NoMemory, WentOn, CardLost, NotKept, NoPlan, DriveFull, Stopped, Stopped];
         let befores = [Nothing, Nothing, Nothing, FolderGone, MostGone, OtherCard, OtherCard, NoRoom, NoteStuck, Meets, Crashes];
         let path = note_path(game).unwrap();
         let pipelines = path.parent().unwrap().to_path_buf();
@@ -3332,7 +3332,7 @@ mod tests {
                         met += 1;
                         meet(&pipelines, BOOK, &[met]);
                     }
-                    Crashes => std::fs::write(&bad, format!("{SUSPECT} fp={IDENTITY} exit code: 0xc0000005\n")).unwrap(),
+                    Crashes => std::fs::write(&bad, format!("{DOUBTED} fp={IDENTITY} exit code: 0xc0000005\n")).unwrap(),
                     NoRoom | Nothing => {}
                 }
                 let mut start = Walk { world: &mut world, end, day: 0, no_room: before == NoRoom, began: false };
@@ -3342,13 +3342,13 @@ mod tests {
                 said += &format!("{before:?}, {end:?}: {}; ", if began { 'm' } else { '-' });
                 if began {
                     (failures, dry) = match end {
-                        Well | NoneForTheSuspect | WentOn => (0, 0),
+                        Well | NoneForTheDoubted | WentOn => (0, 0),
                         CardLost | NotKept | NoPlan => (failures + 1, 0),
                         NoGain => (failures, dry + 1),
                         NoMemory => (failures, 0),
                         DriveFull | Stopped => (failures, dry),
                     };
-                    dry += usize::from(end == NoneForTheSuspect && bad.exists());
+                    dry += usize::from(end == NoneForTheDoubted && bad.exists());
                 } else if !matches!(before, NoRoom | NoteStuck) && failures < 2 && dry < 3 && !is_all_there(&world) {
                     return Err(format!("nothing is made, and it is not all there: {said}"));
                 }
