@@ -2151,8 +2151,11 @@ impl Recorder {
             // SAFETY: the list being recorded and a live buffer.
             unsafe { crash::sized(open, kind, &buffer, at) };
         }
-        // SAFETY: a live buffer, a signature of ours; the caller's list.
+        // (A live buffer, a signature of ours; the caller's list.)
+        let began = super::taken_in::begins();
+        // SAFETY: as above.
         unsafe { list.ExecuteIndirect(&r.signatures[kind], 1, buffer, at, None, 0) };
+        super::taken_in::called(began, &|| self.program.as_ref().map(|(_, p)| p.names()).unwrap_or_default());
         self.tally.indirect += 1;
         true
     }

@@ -76,10 +76,55 @@ static BESIDE: Count = Count::new();
 static FIRST: Count = Count::new();
 static BY_DRAWS: Count = Count::new();
 
+/// A pipeline's state, and its root signature where it is a compute program's.
+pub(crate) type InUse = (ID3D12PipelineState, Option<ID3D12RootSignature>);
+
+/// A call the card would read its numbers of, as the engine's are: three noughts. And heaps, for a signature that opens both has to find some.
+struct Calls {
+    signature: ID3D12CommandSignature,
+    noughts: ID3D12Resource,
+    heaps: [Option<ID3D12DescriptorHeap>; 2],
+}
+
+/// Whether each compute program is called too, not only set (`LEONIDA_NATIVE_TAKEN_IN_CALLS=1`).
+fn calls_too() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LEONIDA_NATIVE_TAKEN_IN_CALLS").is_ok_and(|v| v.trim() == "1"))
+}
+
+impl Calls {
+    fn new(device: &ID3D12Device) -> windows::core::Result<Calls> {
+        let argument = D3D12_INDIRECT_ARGUMENT_DESC { Type: D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, ..Default::default() };
+        let desc = D3D12_COMMAND_SIGNATURE_DESC { ByteStride: 12, NumArgumentDescs: 1, pArgumentDescs: &argument, NodeMask: 0 };
+        let of = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
+        let bytes = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: 256,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let (mut signature, mut noughts) = (None::<ID3D12CommandSignature>, None::<ID3D12Resource>);
+        // SAFETY: plain creations. (Memory that is made so is nought.)
+        unsafe {
+            device.CreateCommandSignature(&desc, None, &mut signature)?;
+            device.CreateCommittedResource(&of, D3D12_HEAP_FLAG_NONE, &bytes, D3D12_RESOURCE_STATE_GENERIC_READ, None, &mut noughts)?;
+            let heap = |kind| device.CreateDescriptorHeap::<ID3D12DescriptorHeap>(&D3D12_DESCRIPTOR_HEAP_DESC { Type: kind, NumDescriptors: 64, Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, NodeMask: 0 });
+            let heaps = [Some(heap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)?), Some(heap(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER)?)];
+            let nothing = || windows::core::Error::from(windows::Win32::Foundation::E_FAIL);
+            Ok(Calls { signature: signature.ok_or_else(nothing)?, noughts: noughts.ok_or_else(nothing)?, heaps })
+        }
+    }
+}
+
 /// A list that is never run.
 pub(super) struct Lane {
     allocator: ID3D12CommandAllocator,
     list: ID3D12GraphicsCommandList,
+    calls: Option<Calls>,
 }
 
 impl Lane {
@@ -90,25 +135,32 @@ impl Lane {
             let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
             super::ours::recording(&allocator, &list);
             list.Close()?;
-            Ok(Lane { allocator, list })
+            Ok(Lane { allocator, list, calls: None })
         }
     }
 
     /// Sets one that nobody else has yet.
     pub(super) fn first(&self, state: &ID3D12PipelineState) -> windows::core::Result<Duration> {
-        self.round(std::slice::from_ref(state), &mut |took| FIRST.one(took))
+        self.round(&[(state.clone(), None)], &mut |took| FIRST.one(took))
     }
 
     /// Sets each of them once. `long` hears of those that took long.
-    fn round(&self, states: &[ID3D12PipelineState], long: &mut dyn FnMut(Duration)) -> windows::core::Result<Duration> {
+    fn round(&self, states: &[InUse], long: &mut dyn FnMut(Duration)) -> windows::core::Result<Duration> {
         // SAFETY: a list of our own that the card never gets, so it is through with it; the states live meanwhile.
         unsafe {
             self.allocator.Reset()?;
             self.list.Reset(&self.allocator, None)?;
+            if let Some(calls) = &self.calls {
+                self.list.SetDescriptorHeaps(&calls.heaps);
+            }
             let began = Instant::now();
             let mut last = began;
-            for state in states {
+            for (state, root) in states {
                 self.list.SetPipelineState(state);
+                if let (Some(calls), Some(root)) = (&self.calls, root) {
+                    self.list.SetComputeRootSignature(root);
+                    self.list.ExecuteIndirect(&calls.signature, 1, &calls.noughts, 0, None, 0);
+                }
                 let now = Instant::now();
                 let took = now.saturating_duration_since(std::mem::replace(&mut last, now));
                 if took >= LONG {
@@ -121,18 +173,32 @@ impl Lane {
     }
 }
 
+/// Only what was in use the last time, too, is called: two threads that had a new state set at once have brought NVIDIA's driver down, and nobody knows that of
+/// its first call. What is not stays to be set alone.
+fn not_new(now: &mut [InUse], before: &[InUse]) {
+    let known: std::collections::HashSet<*mut std::ffi::c_void> = before.iter().map(|(state, _)| windows::core::Interface::as_raw(state)).collect();
+    for (state, root) in now {
+        if !known.contains(&windows::core::Interface::as_raw(state)) {
+            *root = None;
+        }
+    }
+}
+
 /// The thread's work. `in_use`: the pipelines drawn with lately.
-pub(super) fn work(device: &ID3D12Device, in_use: &dyn Fn() -> Vec<ID3D12PipelineState>) {
+pub(super) fn work(device: &ID3D12Device, in_use: &dyn Fn() -> Vec<InUse>) {
     clock_runs();
     if !on() {
         return;
     }
-    let lane = match Lane::new(device) {
+    let mut lane = match Lane::new(device) {
         Ok(lane) => lane,
         Err(e) => return tracing::warn!("PC renderer: the driver's new versions are taken in by whoever draws: {e}"),
     };
-    tracing::info!("PC renderer: the driver's new versions of programs are taken in beside the frame ({SWITCH})");
-    let (mut states, mut asked, mut at_it) = (Vec::new(), None::<Instant>, None::<Instant>);
+    if calls_too() {
+        lane.calls = Calls::new(device).inspect_err(|e| tracing::warn!("PC renderer: no calls beside the frame: {e}")).ok();
+    }
+    tracing::info!("PC renderer: the driver's new versions of programs are taken in beside the frame ({SWITCH}), each compute program {}", if lane.calls.is_some() { "called too" } else { "set" });
+    let (mut states, mut asked, mut at_it) = (Vec::<InUse>::new(), None::<Instant>, None::<Instant>);
     loop {
         if super::driver::lately() >= AT_IT {
             at_it = Some(Instant::now());
@@ -143,7 +209,9 @@ pub(super) fn work(device: &ID3D12Device, in_use: &dyn Fn() -> Vec<ID3D12Pipelin
             continue;
         }
         if asked.is_none_or(|at| at.elapsed() >= ASKED) {
-            (states, asked) = (in_use(), Some(Instant::now()));
+            let mut now = in_use();
+            not_new(&mut now, &states);
+            (states, asked) = (now, Some(Instant::now()));
         }
         match lane.round(&states, &mut |took| BESIDE.one(took)) {
             Ok(took) => std::thread::sleep((took * RESTS).max(REST)),
@@ -184,6 +252,34 @@ pub(super) fn is_over(began: u64, told: bool) {
     }
 }
 
+/// A call whose numbers the card reads is over. Shorter than this (a sixteenth of [`LONG`]) it is a usual one.
+static CALLED: Count = Count::new();
+/// Whose calls took long since the last line: how many, their time and the longest.
+static BY_NAME: std::sync::Mutex<std::collections::BTreeMap<String, (u32, Duration, Duration)>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+#[inline]
+pub(super) fn called(began: u64, name: &dyn Fn() -> String) {
+    let (gone, long) = (clock().saturating_sub(began), TICKS.load(Relaxed));
+    if long != 0 && gone >= long / 16 {
+        called_long(gone as f64 / long as f64, name);
+    }
+}
+
+#[cold]
+fn called_long(times: f64, name: &dyn Fn() -> String) {
+    let took = LONG.mul_f64(times);
+    CALLED.one(took);
+    // (By name from four times that on: a name is a few words to write.)
+    if took >= LONG / 4 {
+        let mut by = BY_NAME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (n, all, longest) = by.entry(name()).or_default();
+        (*n, *all, *longest) = (*n + 1, *all + took, took.max(*longest));
+    }
+    if let Some(began) = Instant::now().checked_sub(took) {
+        slow::spent(On::Driver, began);
+    }
+}
+
 #[cold]
 fn took_in(times: f64, told: bool) {
     let took = LONG.mul_f64(times);
@@ -193,12 +289,20 @@ fn took_in(times: f64, told: bool) {
     }
 }
 
+/// The sixteen that took the most, in words.
+fn by_name() -> String {
+    let mut all: Vec<_> = std::mem::take(&mut *BY_NAME.lock().unwrap_or_else(std::sync::PoisonError::into_inner)).into_iter().collect();
+    all.sort_by_key(|(_, (_, took, _))| std::cmp::Reverse(*took));
+    let each: Vec<String> = all.iter().take(16).map(|(name, (n, took, longest))| format!("{name} {n}x {:.2} ms (longest {:.2})", took.as_secs_f64() * 1e3, longest.as_secs_f64() * 1e3)).collect();
+    if each.is_empty() { String::new() } else { format!("; over {:?}, {} programs: {}", LONG / 4, all.len(), each.join(", ")) }
+}
+
 /// What was taken in since the last line, for the log.
 pub(crate) fn line() -> Option<String> {
-    let all = [&BESIDE, &FIRST, &BY_DRAWS].map(Count::take);
+    let all = [&BESIDE, &FIRST, &BY_DRAWS, &CALLED].map(Count::take);
     all.iter().any(Option::is_some).then(|| {
-        let [beside, first, by_draws] = all.map(|count| count.unwrap_or_else(|| "none".to_owned()));
-        format!("PC renderer: the driver's work left to who sets a pipeline, calls over {LONG:?}: of new versions beside the frame {beside}; of new pipelines by who made them {first}; by whoever drew {by_draws}")
+        let [beside, first, by_draws, called] = all.map(|count| count.unwrap_or_else(|| "none".to_owned()));
+        format!("PC renderer: the driver's work left to who sets a pipeline, calls over {LONG:?}: of new versions beside the frame {beside}; of new pipelines by who made them {first}; by whoever drew {by_draws}; calls the card reads the numbers of, over {:?}: {called}{}", LONG / 16, by_name())
     })
 }
 
@@ -208,7 +312,8 @@ pub(super) fn rounds(device: &ID3D12Device, states: &[ID3D12PipelineState], n: u
     let lane = Lane::new(device).expect("a list");
     std::thread::scope(|s| {
         s.spawn(others);
-        (0..n).map(|_| lane.round(states, &mut |_| ()).expect("a round")).sum()
+        let states: Vec<InUse> = states.iter().map(|s| (s.clone(), None)).collect();
+        (0..n).map(|_| lane.round(&states, &mut |_| ()).expect("a round")).sum()
     })
 }
 

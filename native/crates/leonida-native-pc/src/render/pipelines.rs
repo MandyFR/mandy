@@ -888,12 +888,12 @@ impl Pipelines {
     }
 
     /// The states draws wanted in this turn or the one before, without those no list has had set yet ([`super::taken_in`]).
-    pub(crate) fn in_use(&self) -> Vec<ID3D12PipelineState> {
+    pub(crate) fn in_use(&self) -> Vec<super::taken_in::InUse> {
         let s = &*self.shared;
         let now = s.turn.load(Ordering::Relaxed);
         let wanted = |m: &&Arc<Made>| m.last.load(Ordering::Relaxed).saturating_add(1) >= now;
         // (Those stay for [`STAYS`] turns.)
-        let set = |m: &Arc<Made>| m.there().filter(|t| t.used.get().is_some()).map(|t| t.state.clone());
+        let set = |m: &Arc<Made>| m.there().filter(|t| t.used.get().is_some()).map(|t| (t.state.clone(), m.signature.clone().filter(|_| m.plan.stages.iter().any(|s| s.stage == Stage::Compute))));
         lock(&s.there).iter().filter(wanted).filter_map(set).collect()
     }
 
