@@ -33,7 +33,7 @@ pub(crate) mod list_room;
 pub mod map_cursor;
 pub(crate) mod path_tracing;
 #[cfg(test)]
-mod mapped;
+pub(crate) mod mapped;
 mod no_effects;
 pub(crate) mod object_room;
 pub(crate) mod order;
@@ -43,6 +43,7 @@ mod queue_put;
 pub mod rain;
 mod rain_range;
 mod ranges;
+mod ray_gather;
 mod ray_scene;
 mod record_guard;
 mod record_room;
@@ -130,6 +131,16 @@ pub(crate) fn thread_block() -> usize {
         // SAFETY: the array has a place for every module with such data.
         Some(slot) if array != 0 => unsafe { ((array + slot as usize * 8) as *const usize).read() },
         _ => 0,
+    }
+}
+
+/// What comes last, because it compares all the code it does the work of, and what others put in there counts ([`ray_gather`]).
+///
+/// # Safety
+/// As [`install`], with all other changes in place.
+pub unsafe fn finish(base: usize) {
+    if crate::title::BUILD == image::BUILD && crate::render::finds_with_rays() {
+        ray_gather::install(base);
     }
 }
 
