@@ -139,6 +139,8 @@ impl Field {
     /// `span` bytes of addresses, of which the last tile is never dealt out. `structures`: rays are traced through what lies in it. Memory is
     /// put behind it through `mapper`, for which queues that run lists wait; `whole`: there is some behind all of it from the start.
     pub(super) fn new(device: &ID3D12Device, mapper: &Arc<Mapper>, span: u64, structures: bool, whole: bool) -> Result<Field, String> {
+        #[cfg(test)]
+        let span = crate::d3d::tests::longest(span);
         let desc = buffer_desc(span, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
         let state = if structures { D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE } else { D3D12_RESOURCE_STATE_COMMON };
         let mut resource: Option<ID3D12Resource> = None;

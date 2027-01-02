@@ -653,6 +653,7 @@ export function createMockBackend(name: ScenarioName, options: MockOptions = {})
     sendReport: () => new Promise((resolve) => setTimeout(() => resolve(scenario.sent), 300)),
     saveReport: () => Promise.resolve('C:\\Example\\Logs\\mandy-report-1765000000.txt'),
     myReports: () => Promise.resolve(scenario.myReports.map((report) => ({ ...report }))),
+    reportsBlocked: () => Promise.resolve(scenario.reportsBlocked),
     myReportsSeen: () => Promise.resolve(),
     writeBack: () => Promise.resolve({ kind: 'sent' }),
     openLogs: () => Promise.resolve(),

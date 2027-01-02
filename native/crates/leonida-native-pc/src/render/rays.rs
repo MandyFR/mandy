@@ -26,8 +26,10 @@ use windows::core::{Interface, w};
 use super::card::{Intel, Radeon};
 use super::fast::Sum;
 use super::field::{ALIGN, Field};
+use super::first_drawn;
 use super::mapper::Mapper;
 use super::queues::Queue;
+use super::suns_rays::suns;
 use super::views::Mapped;
 use crate::d3d::err;
 use crate::title::get;
@@ -1228,6 +1230,7 @@ impl Rays {
             Ok(at) => {
                 self.counts.taken.fetch_add(1, Relaxed);
                 self.notes("taken", at, bytes);
+                suns().dealt_out(self.structures.va + at, bytes, first_drawn::frames());
                 self.taken().insert(at, Taken { len: bytes, file, ..Default::default() });
                 Some(self.structures.va + at)
             }
@@ -1257,6 +1260,7 @@ impl Rays {
         }
         self.counts.taken.fetch_add(1, Relaxed);
         self.notes("dealt out", at, bytes);
+        suns().dealt_out(address, bytes, first_drawn::frames());
         // (What lay there and began elsewhere is overwritten soon. One that begins at the same place gets a new entry when it is built. Where the card keeps the list the
         // old one is there until this one is built: [`Rays::ends_what_lay_there`].)
         if let Places::Processor(places) = &self.places {
@@ -1356,6 +1360,7 @@ impl Rays {
 
     fn leaves(&self, at: u64, t: &Taken, now: u64) {
         self.counts.given_back.fetch_add(1, Relaxed);
+        suns().given_back(self.structures.va + at, first_drawn::frames());
         // The list of places keeps it: until its memory goes ([`Rays::frame`]), or until a list of ours strikes it out ([`Rays::gone`]), behind all that name it. The
         // engine gives a structure back a frame or two after its last use, and the card may be two frames behind. (Until 12-24 it was struck out at once, and what
         // it belonged to was missing from reflections for a frame.)

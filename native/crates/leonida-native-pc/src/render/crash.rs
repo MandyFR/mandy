@@ -531,6 +531,7 @@ pub(crate) fn told(device: &ID3D12Device) -> String {
     SAID.get_or_init(|| {
         // (Lines by themselves, for they can be long. What two or three reports have in common in them narrows down which program it was.)
         super::stood::which().iter().for_each(|which| tracing::error!("PC renderer: begun and not finished as the card was lost: {which}"));
+        super::suns_rays::suns().report(super::first_drawn::frames(), &super::stood::unfinished()).iter().for_each(|given| tracing::error!("PC renderer: what the sun's rays were given before the card was lost: {given}"));
         crate::settings::watch_next_start();
         if super::guests::is_so(why.code()) {
             crate::settings::window_by_engine();

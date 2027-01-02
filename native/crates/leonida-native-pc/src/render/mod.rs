@@ -198,6 +198,7 @@ pub(crate) mod streamline;
 mod stretch;
 mod stuck;
 pub(crate) mod submit;
+mod suns_rays;
 pub(crate) mod targets;
 mod targets_ahead;
 mod targets_in_play;

@@ -1302,7 +1302,10 @@ impl Space {
             self.window_from(at, 1)?;
             self.window_from(at, 2)?;
         }
-        let desc = buffer_desc(self.wide, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        let bytes = self.wide;
+        #[cfg(test)]
+        let bytes = crate::d3d::tests::longest(bytes);
+        let desc = buffer_desc(bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
         let mut resource: Option<ID3D12Resource> = None;
         // SAFETY: a plain creation.
         unsafe { self.device.CreateReservedResource(&desc, D3D12_RESOURCE_STATE_COMMON, None, &mut resource) }.map_err(err("a window"))?;

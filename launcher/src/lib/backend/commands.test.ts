@@ -396,12 +396,13 @@ const rows: Row[] = [
     args: { said: 'driving' },
   },
   { method: 'myReports', run: (c) => c.myReports(true), command: 'my_reports', args: { ask: true } },
+  { method: 'reportsBlocked', run: (c) => c.reportsBlocked(), command: 'reports_blocked', args: undefined },
   { method: 'myReportsSeen', run: (c) => c.myReportsSeen(), command: 'my_reports_seen', args: undefined },
   {
     method: 'writeBack',
-    run: (c) => c.writeBack(16, 'Which card?', 'yes'),
+    run: (c) => c.writeBack(16, 'Which card?', 'yes', true),
     command: 'write_back',
-    args: { number: 16, answer: 'Which card?', said: 'yes' },
+    args: { number: 16, answer: 'Which card?', said: 'yes', log: true },
   },
   { method: 'openLogs', run: (c) => c.openLogs(), command: 'open_logs', args: undefined },
   { method: 'openLink', run: (c) => c.openLink('site'), command: 'open_link', args: { name: 'site' } },
@@ -453,7 +454,7 @@ describe('commands', () => {
   test('the table covers every command exactly once', () => {
     expect(rows.map((r) => r.command).sort()).toEqual([...COMMAND_NAMES].sort())
     expect(new Set(rows.map((r) => r.method)).size).toBe(rows.length)
-    expect(COMMAND_NAMES).toHaveLength(100)
+    expect(COMMAND_NAMES).toHaveLength(101)
   })
 
   test.each(rows)('$method sends $command with the exact arguments', async (row) => {

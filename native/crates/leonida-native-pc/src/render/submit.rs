@@ -37,6 +37,7 @@ use super::queues::Queue;
 use super::recorder::{Lists, Open};
 use super::slow::{self, On};
 use super::stood::soon;
+use super::suns_rays::suns;
 use super::unbuilt;
 use super::views::Bound;
 use crate::d3d::err;
@@ -317,6 +318,8 @@ pub(crate) struct Submission {
     /// a lost one, whose fences say that all is done.
     seen: [AtomicU64; QUEUES],
     came: AtomicU64,
+    /// The last look itself, whether one came further or not.
+    looked: AtomicU64,
     lost: AtomicU64,
     since: Instant,
 }
@@ -359,6 +362,7 @@ impl Submission {
             counts: Counts::default(),
             seen: Default::default(),
             came: AtomicU64::new(0),
+            looked: AtomicU64::new(0),
             lost: AtomicU64::new(0),
             since: Instant::now(),
         })
@@ -465,6 +469,7 @@ impl Submission {
         fresh::sending();
         // (Those that went since the last signal are the last of `ran`.)
         let numbers = g.ran[g.ran.len().saturating_sub(g.group.len())..].iter().map(|ran| ran.pair);
+        suns().went(which, numbers.clone());
         unbuilt::went(which, numbers, || self.done(), |address, value| self.signals.says(address, value));
         let along = self.along(which, g);
         let mut group = std::mem::take(&mut g.group);
@@ -616,7 +621,7 @@ impl Submission {
         if lost == 0 && unsafe { self.device.GetDeviceRemovedReason() }.is_ok() {
             return String::new();
         }
-        let ago = (if lost == 0 { self.now() } else { lost }).saturating_sub(self.came.load(Relaxed)) / 1000;
+        let [ago, looked] = [&self.came, &self.looked].map(|then| (if lost == 0 { self.now() } else { lost }).saturating_sub(then.load(Relaxed)) / 1000);
         let queue = |(card, seen): (&Card, &AtomicU64)| {
             let seen = seen.load(Relaxed);
             let all = soon(&card.going).map_or_else(|| "?".to_owned(), |g| g.signalled.to_string());
@@ -628,8 +633,9 @@ impl Submission {
         let far: Vec<String> = self.cards.iter().zip(&self.seen).map(queue).collect();
         format!(
             "; for the last {ago} ms before the loss was seen no signal came: its queues had come to signal {} (Windows cuts all of them off at once: a list that is begun and \
-             not finished may only have been under way)",
-            far.join("; ")
+             not finished may only have been under way); memory behind addresses, as it was seen {looked} ms before: {}",
+            far.join("; "),
+            self.mapper.before_the_loss()
         )
     }
 
@@ -655,6 +661,14 @@ impl Submission {
         format!(", at a wait or at a list in front of it: the word at {:#x} is to say {}, the card has {now} there, {memory}, and {who}", h.address, h.value)
     }
 
+    /// Sees how far the memory behind addresses is, for the report on a lost card. (Our own thread sleeps while nothing comes, so who watches for a card that stands looks as
+    /// well, [`super::standing`].)
+    pub(super) fn look_at_mappings(&self) {
+        if self.mapper.look() {
+            self.looked.fetch_max(self.now(), Relaxed);
+        }
+    }
+
     /// Does what waited for the card, as far as it has come. How far that is.
     pub(crate) fn land(&self) -> [u64; QUEUES] {
         // SAFETY: plain queries. (A device that is gone says all ones: nothing of it matters any more.)
@@ -670,6 +684,7 @@ impl Submission {
             if came {
                 self.came.store(self.now(), Relaxed);
             }
+            self.look_at_mappings();
         }
         // (Behind that: a batch that is through finds the words it wrote in memory before its own is.)
         self.signals.look(&self.mapper);
@@ -848,6 +863,7 @@ impl Submission {
     /// The list `number`, which was just begun, as its recorder gets it: itself, or what notes for it.
     fn lent(&self, number: usize, compute: bool) -> Open {
         unbuilt::begins(number);
+        suns().begins(number);
         let mut pairs = lock(&self.pairs);
         let pair = &mut pairs[number];
         pair.noted = false;
@@ -1147,7 +1163,7 @@ impl Signals {
                 }
                 late.retain(|l| l.by_card || l.address != address);
                 if has.max(there.unwrap_or(0)) > value {
-                    // (It falls as this is written: who waits behind that waits for what comes then.)
+                    // (It falls as this is written. A wait behind that is handed to the card and not left out, see [`Self::is_there`].)
                     self.fell.fetch_add(1, Relaxed);
                     s.fell = true;
                 }
@@ -1206,7 +1222,8 @@ impl Signals {
         }
     }
 
-    /// Whether the card has the word say `value` by now, and says no less later: a wait for it is over before it begins.
+    /// Whether the card has the word say `value` by now, and says no less later: a wait for it is over before it begins. (A wait for a word that fell is the card's. That holds the
+    /// queue only if the fall is done by then: Direct3D answers a wait for good once the fence has said as much since it was handed in. Not mended.)
     fn is_there(&self, address: u64, value: u64) -> bool {
         // SAFETY: a plain query. (All ones: the device is gone.)
         let there = self.skips

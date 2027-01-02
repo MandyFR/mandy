@@ -864,7 +864,11 @@ export interface BugReport {
 }
 
 /** `send_report`: how it went. `development` is a launcher that is not a released one, which sends nothing. */
-export type SentReport = { kind: 'sent'; number: number } | { kind: 'many' | 'failed' | 'development' }
+export type SentReport =
+  | { kind: 'sent'; number: number }
+  | { kind: 'many' | 'failed' | 'development' }
+  /** The team takes no more from this player; `said`: its words, empty for none of its own. */
+  | { kind: 'banned'; said: string }
 
 /** `my_reports`: a report this player sent, and where the team is with it. */
 export interface MyReport {
@@ -884,14 +888,16 @@ export interface MyReport {
   news: boolean
   /** What the relay knows this launcher by when the player writes back; empty for one sent before that was there. */
   key: string
-  /** What the player wrote back to `answer`; empty until they do. */
+  /** What the player added last, since `answer` if there is one; empty until they do. */
   back: string
+  /** Which bug it is (`BugReport.bug`); empty for one sent before that was kept. */
+  bug: string
 }
 
-/** `write_back`: how it went. `late`: it is fixed by now, or there is a newer answer. */
-export interface WrittenBack {
-  kind: 'sent' | 'many' | 'late' | 'failed' | 'development'
-}
+/** `write_back`: how it went. `late`: it is fixed in a later version, or there is a newer answer. */
+export type WrittenBack =
+  | { kind: 'sent' | 'many' | 'late' | 'failed' | 'development' }
+  | { kind: 'banned'; said: string }
 
 export interface SavedLogs {
   path: string
