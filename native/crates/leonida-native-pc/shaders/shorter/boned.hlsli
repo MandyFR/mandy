@@ -1,4 +1,5 @@
-// Things hung on bones, a group for each piece: 0a2ea81ca59d6510 (one bone a vertex) and 29f7805ffefc2e63 (up to four, weighted: FOUR_BONES).
+// Things hung on bones, a group for each piece: 0a2ea81ca59d6510 and fd08d25a8c755b78 (one bone a vertex; the second hands on the other set of directions of
+// the texture too: SECOND_FRAME) and 29f7805ffefc2e63 (up to four, weighted: FOUR_BONES).
 //
 // Same values as the translated program, in its order of calculation. That waits for one word after the other, fifteen times in a row
 // (twenty with four bones); here all that can be asked for at a time is, which leaves seven, and the three sets of places in a texture share one
@@ -33,13 +34,22 @@ struct Out {
 #ifdef PACKED_HALVES
     nointerpolation uint4 stands : HALVES_BAILKMKNBEFNCMNN;
     nointerpolation uint4 along_ : HALVES_HELDKEIHDCEPKAKE;
+#ifdef SECOND_FRAME
+    nointerpolation uint4 across_ : HALVES_OAPPMCJPABPCBHOF;
+    nointerpolation uint2 second_ : HALVES_ACFIFEHCMEHEKOMJ;
+#else
     nointerpolation uint2 across_ : HALVES_CMEDNDNMGGHIILOH;
+#endif
 #else
     float3 t3 : TEXCOORD3;
     float3 t4 : TEXCOORD4;
     float3 t13 : TEXCOORD13;
     float4 t5 : TEXCOORD5;
     float4 t6 : TEXCOORD6;
+#ifdef SECOND_FRAME
+    float3 t7 : TEXCOORD7;
+    float3 t8 : TEXCOORD8;
+#endif
 #endif
     float3 t10 : TEXCOORD10;
     float t22 : TEXCOORD22;
@@ -173,16 +183,28 @@ void main(uint tid : SV_GroupIndex, uint3 group : SV_GroupID, out vertices Out v
     v.t0 = float4(PLACED(uv0), PLACED(uv1));
     v.t1 = PLACED(uv2);
     v.t2 = uvOf(hUv3, uw3, vbScale.w);
+#ifdef SECOND_FRAME
+    const float3 uw = IN_WORLD(ub), across2 = unit(crossed(uw, nw3, mad((float)(sw >> 30) * 0.333333343, 2, -1)));
+#endif
 #ifdef PACKED_HALVES
     v.stands = uint4(halves(at), halves(nw3));
     v.along_ = uint4(halves(N), halves(float4(tw, side)));
+#ifdef SECOND_FRAME
+    v.across_ = uint4(halves(float4(bt, turn)), halves(uw));
+    v.second_ = halves(across2);
+#else
     v.across_ = halves(float4(bt, turn));
+#endif
 #else
     v.t3 = halves(at);
     v.t4 = halves(nw3);
     v.t13 = halves(N);
     v.t5 = halves(float4(tw, side));
     v.t6 = halves(float4(bt, turn));
+#ifdef SECOND_FRAME
+    v.t7 = halves(uw);
+    v.t8 = halves(across2);
+#endif
 #endif
     v.t10 = local;
     v.t22 = 0;

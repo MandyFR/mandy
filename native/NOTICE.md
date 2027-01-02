@@ -21,6 +21,10 @@ first one of this folder.
 
 - **Tequila** (GPL-3.0-or-later): the new streamed texture creation budget in `files_card.rs`, by **Marc Mas**
   (`9fa07076`), with later adjustments by **recompdev** (`6c821b9a`).
+- **The engine's shared tables of views filled as a whole** (`render/ready_tables.rs`, with its tests): recompdev's **Tequila** (`2e7bb2b6`, GPL-3.0-or-later), after
+  `fill/descriptors` of **EngineHook** (`dfd0ad8`, GPL-3.0-or-later; `descriptors/walk.rs`, `fill_shared` and `FillBatch::submit_shared`).
+- **A slot that was found to keep the texture it shows is not looked at again until something of it changes** (`render/views.rs`, `SEEN_KEPT`): recompdev's
+  **Tequila** (`149c990d`, GPL-3.0-or-later). Its counts for each thread and its shorter ways for constants and tables are not taken.
 - **Vodka** by skuza (`github.com/skuza-oss/vodka`, GPL-3.0-or-later): its `ff08ad6` and `e9debac` (vodka#4069, reported in vodka#4921) are the source of the
   raw mouse input looked at once a second and taken back from an overlay (`leonida-native-input` `mouselook.rs`, `keep_raw_mouse`), by way of the classic engine's.
 - **Darner**, what its `native/`, `crates/darner-pack`, `crates/darner-shader` and `shaders/replace` had new up to commit
@@ -108,6 +112,9 @@ What Darner's own notice says of these (`leonida-native-*` stands for its `darne
 - **Sunlight in pictures more than 4096 pixels wide** (`leonida_native_shader` `emit/by_hash/code.rs`, "Lighting tiles", and the same word in
   sixteen programs of `shaders/replace`): the places in the title's programs and the wider word are kelvaroq's, by fablinoo and
   contributors (GPL-3.0-or-later), by way of Vodka (`github.com/skuza-oss/vodka` pull request 3916 by challi1337, GPL-3.0-or-later).
+- **The tile balance of the ray traced shadows held to its twelve slices** (`leonida_native_shader` `emit/by_hash/code.rs`, "What the tiles of the sun's ray
+  traced shadows cost"): larp-more-better by cuddlyblanket (`v0.8.1`, `82a3657`, `crates/larp-shader/src/emit/tile_balance.rs`, GPL-3.0-or-later), by way of
+  the classic engine, which has the same two words. Written here: the test.
 - **Room for every recording job, a thread that waits for its turn at a queue** (`leonida-native-pc` `engine/phase_room.rs`, `engine/queue_put.rs`,
   and `engine/mapped.rs` for their tests): Clancy 2.1 (GPL-3.0-or-later), by way of Hustler AMD (`6c78810`, GPL-3.0-or-later).
 - **When a recording job may go ahead of its turn, and recording threads that are woken late** (`leonida-native-pc` `engine/order.rs`, "What keeps a
@@ -1506,6 +1513,13 @@ threads), `files.rs`, `files_card.rs` (what goes ahead, buffers given back, work
   `17e736204a05a105` (`9b730e56`, `36f9d011`), in which lanes without work of their own take on others', after EngineHook's
   `ray_jobs.rs` and, before it, PengVIn, and a zero the compiler cannot see is from EngineHook's `early_reads.rs` (GPL-3.0-or-later).
   What they bind was fitted to the packs here, and each was compared with the pack's own again.
+- From a later version of recompdev/tequila (`64ab2bee`, GPL-3.0-or-later): `9bfc2a16c35cb95b`, `8f690b0f5dbbce02`, `41746154e1045330`, `3a087a87f2a2ad3c`, `89036e16fa081505`,
+  `ba8d52f4ea1a1bac`, `cf43bdbfc75c9296`, `rigid_things.hlsli` and `rigid_fours.hlsli`, which are after EngineHook's `early_reads` and `ray_jobs` (GPL-3.0-or-later). Ours
+  make numbers of bytes and of 16 bits as the pack does, and say one count for a whole group.
+- So are (`9c9d6fdf`) `rigid.hlsli`, `rigid_depth_one.hlsli`, `rigid_depth_many.hlsli` and the fifteen programs that include one of the two.
+- So are `55157e536826fe12`, `93b71ecaee341239` and `910b4be059bfb28f` (`44d64963`), for which `foliage_shadows.hlsli` takes a lamp too; `fd08d25a8c755b78` (`341218a1`); `3e6992c064c72c10`
+  and, for NVIDIA's cards, `792314eae4f7da77` (`5690cba8`), written again with four vertices to a thread in `rigid_layers.hlsli`; `903776ba469c8bac` (`ba524e3b`), written again over
+  `foliage_mesh.hlsli`. Each says one count for a whole group here, and makes numbers of bytes as the pack does.
 
 Parts of `crates/leonida-native-pc/src`, each with the commit it is after
 
@@ -2060,6 +2074,29 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 - From clancy-larp v3.1.17 (`d89b16bb`, ka1qux, GPL-3.0-or-later): a pipeline the driver refuses for a moment is asked for again. That no draw waits meanwhile, and that what the
   driver was at for long is not asked for again, is ours.
 
+`crates/leonida-native-pc/src/render/space/portions.rs`, `src/render/space.rs`, `src/render/views.rs` (`lasts`), `src/render/files_card.rs` (`flying`), `src/system/pieces.rs`
+(`later`, `lend`, `not_lent`) and their tests; `../launcher/src-tauri/src/linux.rs` (`MESA_WAITS`)
+
+- After Suspect 3.3.1 (DKSus17, GPL-3.0-or-later), its patches 162 to 165, 167 and 181: one of AMD's cards under Linux has only those portions of the title's memory open
+  that somebody uses, and memory it has open does not go back. Found, written and measured by Michael, one of Suspect's testers, on an RX 9070. That a closed portion is opened
+  by whoever asks whether it is there, that nobody keeps an address in one, and that the launcher sets Mesa's word are ours. Not tried on such a card here.
+
+`crates/leonida-native-pc/src/render/again.rs` and the lines that ask it in `src/render/recorder.rs`, `src/render/layouts.rs` and `src/render/textures.rs`
+
+- The idea alone, that the end of the picture makes its tables only when they change, is from the notes on `lean_post` in CNF 2.0's `settings.md`. Its source is not
+  published; which volumes these are, how they are told and the code are ours.
+
+`crates/leonida-native-pc/src/render/rays.rs` (`Stands`) and `src/render/structures.rs` (`prepare`)
+
+- After Darner (`ae9de618`, GPL-3.0-or-later): a structure that is brought up to date finds its triangles unpacked and the driver's sizes as they were. There they lie
+  in a buffer of their own and go by what the record says; that they lie behind the structure's corners and go with it, and go along with its smaller copy, is ours.
+  That the driver is asked once for each number of instances is as in Tequila (`render/rays/prebuild.rs`, GPL-3.0-or-later).
+
+`crates/leonida-native-pc/src/render/pipelines.rs` (`with_spare`)
+
+- After Darner (`9e91b443`, GPL-3.0-or-later), which keeps 8,192 pipelines on a PC with 16 GB if 12 of them are free as it starts, and measured what it saves of waits. That it
+  goes by what is free from one second to the next is as in Suspect 3.3.0 (DKSus17, GPL-3.0-or-later). The code is ours.
+
 `crates/leonida-native-pc/src/engine/object_room.rs` (`TASKS_POOL`), `../apps/leonida/src/crowd_room.rs` (models of 192 bytes) (both engines)
 
 - From clancy-larp v3.1.17 (`d89b16bb`, ka1qux, GPL-3.0-or-later), its `engine/object_room.rs`: the pool and the count in the log. The larger number it gives the pool
@@ -2078,3 +2115,9 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
   and for the loader EngineHook's queue of requests (SavageCore, `crates/enginehook-d3d12/src/storage/`) and EngineHook-Revamped's way back to the files (Volteone,
   `crates/enginehook-adapter/src/dstorage/tern.rs`), all GPL-3.0-or-later. Ours: the key by the game's archives and the mods' files, one switch for all of it, and how it goes through this
   program's own copies of textures.
+
+`crates/leonida-native-pc/src/render/folded.rs`, `pack/crates/leonida-native-shader/src/emit/folded_groups.rs`
+
+- From [EngineHook](https://git.gtahub.st/SavageCore/EngineHook) 3.5.1 (GPL-3.0-or-later), by the EngineHook authors, two facts: the engine asks for 1 x 140,559 x 1 groups at the end of
+  the airport's heist, and an RTX 5070 runs none of a direct dispatch from 65,536 in y on. No code taken. Theirs exchanges x and y; which program it is, the fold into z and the number put
+  together again are ours.

@@ -57,7 +57,10 @@ const PACK: &str = "render.pack";
 /// that blend the reflections' rays keep the console's rule for one of endless light;
 /// the march through the fog is ours for fifteen of its 32 kinds of tile;
 /// every program of an AMD card's is cleaned up in part, `emit::set_lean_parts`, and its loops leave by their own end.)
-/// (8: on NVIDIA's cards the march through the fog is ours for two more kinds of tile, which thick mist is made of: two of the sixteen with the height ramps.)
+/// (8: on NVIDIA's cards the march through the fog is ours for two more kinds of tile, which thick mist is made of: two of the sixteen with the height ramps;
+/// on RX 6000 cards the program that cuts out the projected decals says of every one of its places that it differs between the lanes;
+/// on every card the balance of what the tiles of the sun's ray traced shadows cost goes round its twelve slices and no further;
+/// the leaves that come off plants run as a dispatch that is folded where it has too many groups on one side.)
 const PACK_IS: u32 = 8;
 /// What spares the driver of one kind of card (the word begins so), by the switch of the converter that takes it off and its name here; for every card
 /// (no word) what a player may not want in the picture. `make-pack` reads the switches itself; a pack made with one off is another pack ([`without`]).
@@ -102,8 +105,22 @@ const SPARED: &[(&str, &str, &str)] = &[
 /// changes nothing: that is gone on from as by any other card. The same once more for every card: such a pack may be without the programs behind the
 /// reflections that take no colour of a ray that was not traced, and no later number would name them. The first that fits a card counts.)
 /// (And once more for every card: a pack from when number 7 was in the making may be without a part of what that number changed. The same for number 8.)
-const AGAIN: &[(u32, &str, &str)] =
-    &[(3, "amd-64-rdna2", ".1"), (3, "amd-64-later", ".1"), (5, "amd-64-later", ".1"), (6, "intel-", ".2"), (6, "", ".1"), (7, "", ".1"), (8, "", ".2")];
+/// (RX 6000 cards: one from when number 8 was in the making, with the `.2` of every card too, may have the program of the decals as it was. So theirs is
+/// another word, in front of that one.)
+/// (Of number 8 the latest mark stands first, whatever the older ones are: since .4 the sun's tile balance is held to its twelve slices, and since .5 the
+/// leaves that come off plants put the number of their group together from two sides of their dispatch, `render/folded.rs`.)
+const AGAIN: &[(u32, &str, &str)] = &[
+    (3, "amd-64-rdna2", ".1"),
+    (3, "amd-64-later", ".1"),
+    (5, "amd-64-later", ".1"),
+    (6, "intel-", ".2"),
+    (6, "", ".1"),
+    (7, "", ".1"),
+    (8, "", ".5"),
+    (8, "", ".4"),
+    (8, "amd-64-rdna2", ".1"),
+    (8, "", ".2"),
+];
 /// In front of what the launcher shows of a start that takes minutes: `@progress <shaders | pipelines> <done> <of so many> <seconds left>`, the one
 /// form it reads. Its own process says so with this variable.
 const PROGRESS: &str = "@progress ";
@@ -225,7 +242,7 @@ fn begin(exe: &Path, only_prepares: bool) -> Said<u8> {
     list(&at.here, &at.made);
     // (Once more: somebody may have played with the other engine meanwhile.)
     keep_saves(&at.data)?;
-    run(&at, &program, game, &card.kind, &format!("{}|{}|{made_for}", parts.maker.display(), game.display()), only_prepares)
+    run(&at, &program, game, (&card.kind, card.memory), &format!("{}|{}|{made_for}", parts.maker.display(), game.display()), only_prepares)
 }
 
 /// The line for the player if a library of Media Foundation's, which the game asks Windows for, does not load: an N edition of Windows has none,
@@ -752,9 +769,9 @@ fn keep_saves(data: &Path) -> Said<Option<PathBuf>> {
     super::kept::keep(data).map_err(|e| format!("the saves could not be copied first, and without that this engine does not touch them: {e}"))
 }
 
-/// Runs the game to its end. An error: it ended before it began. `kind`: of the card, which the player's settings go by. `raw_by`: how the game has the raw forms of some programs made, should the player want
+/// Runs the game to its end. An error: it ended before it began. `kind`: of the card, which the player's settings go by, and how many bytes of memory it has. `raw_by`: how the game has the raw forms of some programs made, should the player want
 /// raw reflections (`render/rr/made.rs`).
-fn run(at: &Folders, program: &Path, game: &Path, kind: &str, raw_by: &str, only_prepares: bool) -> Said<u8> {
+fn run(at: &Folders, program: &Path, game: &Path, (kind, memory): (&str, u64), raw_by: &str, only_prepares: bool) -> Said<u8> {
     let _ = std::fs::create_dir_all(at.log.parent().unwrap_or(&at.made));
     let _ = std::fs::remove_file(&at.log);
     let mut run = Command::new(program);
@@ -764,7 +781,7 @@ fn run(at: &Folders, program: &Path, game: &Path, kind: &str, raw_by: &str, only
         ("LEONIDA_NATIVE_CACHE_DIR", &at.config.cache_dir),
         ("LEONIDA_NATIVE_DATA_DIR", &at.config.data_dir),
     ]);
-    run.env("LEONIDA_NATIVE_RAW_BY", raw_by).env("LEONIDA_NATIVE_CARD", kind);
+    run.env("LEONIDA_NATIVE_RAW_BY", raw_by).env("LEONIDA_NATIVE_CARD", kind).env("LEONIDA_NATIVE_CARD_BYTES", memory.to_string());
     if only_prepares {
         run.env(render::ONLY_PREPARES, "1");
     }
@@ -1421,8 +1438,8 @@ mod tests {
         }
     }
 
-    /// A pack from when its number, 6 or 7, was in the making is not gone on from, on any card. The finished ones of 6 and 7 are, and one of number 5,
-    /// on every card.
+    /// A pack from when its number, 6, 7 or 8, was in the making is not gone on from, on any card. The finished ones of 6 and 7 are, and one of number 5,
+    /// on every card. One of number 8 counts with the last word alone, 8.5: any other is made again whole.
     #[test]
     fn a_pack_from_when_its_number_was_in_the_making_is_made_again() {
         let at = Scratch::new("making");
@@ -1431,9 +1448,14 @@ mod tests {
             std::fs::write(note(&at.0), format!("1.0 {kind} {number} 6")).unwrap();
             (pack_is_there(&at.0, &made_for("1.0", kind, PACK_IS, "")), earlier(&at.0, "1.0", kind, ""))
         };
-        let cards = ["intel-32", "nvidia-32", "amd-64-later"];
-        assert_eq!(cards.map(|kind| [is(kind, "7"), is(kind, "7.1"), is(kind, "8")]), [[(false, None), (false, Some(7)), (false, None)]; 3]);
-        assert_eq!(cards.map(|kind| is(kind, "8.2")), [(true, None); 3]);
+        for kind in [
+            "nvidia-32", "intel-32", "intel-32-without-barycentrics", "other-32", "amd-64-rdna2", "amd-64-rdna2-without-rays", "amd-64-rdna3", "amd-64-later",
+        ] {
+            assert_eq!([is(kind, "7"), is(kind, "7.1")], [(false, None), (false, Some(7))], "{kind}");
+            // (Written out, not asked of [`AGAIN`]: of the marks that fit a card the first counts, and an older one in front would be taken for the latest.)
+            assert_eq!(["8", "8.1", "8.2", "8.3", "8.4"].map(|number| is(kind, number)), [(false, None); 5], "{kind}");
+            assert_eq!(is(kind, "8.5"), (true, None), "{kind}");
+        }
         for kind in ["intel-32", "intel-32-without-rays", "intel-32-without-barycentrics"] {
             assert_eq!([is(kind, "6"), is(kind, "6.1"), is(kind, "6.2")], [(false, None), (false, None), (false, Some(6))], "{kind}");
             assert_eq!(is(kind, "5"), (false, Some(5)), "{kind}");

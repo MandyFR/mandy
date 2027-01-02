@@ -531,10 +531,37 @@ in x on a direct and on a compute queue:
 | Microsoft Basic Render Driver (software) | Windows 11 26300 | 65,535 |
 | AMD | not measured | |
 
-In y the RTX takes the low 16 bits (65,536 groups run none); the title's long lists are all in x. So a dispatch past the
-limit loses nothing on the first two, and its last tiles, the bottom of the picture, on a card that does as the third.
+In y the RTX takes the low 16 bits (65,536 groups run none); the title's long lists are in x but for one (the next
+section). So a dispatch past the limit loses nothing on the first two, and its last tiles, the bottom of the picture, on a
+card that does as the third.
 Each start asks the card (`indirect/whole.rs`), and the 121 run in parts only where it cuts, each part told the number of
 its first group (`USER_GROUP_BASE`) and only as many parts as the size the title renders at can fill. A dispatch in parts
 charges nothing to the list's budget of the argument clamp: a list with the reflections, the gather and the resolves of a
 3840x2160 picture would spend it before its last programs. What the records ask in play is looked at now and then
 (`indirect/watch.rs`), and a program past the limit is named in the log.
+
+## A direct dispatch of more than 65,535 groups in y
+
+One program of the title's can ask for that: the leaves that come off plants where something goes through them
+(`CSVegetationPtFxOBBGpuSpawn`, `e75ab410050ae3e0`). Read from the title's code: it is dispatched once for each box that
+goes through plants, by numbers the processor has, with a group for each 64 plants in x and one for each random point of
+the box in y. That is the box's volume times the effect's density, and nothing bounds it. That this call is this
+program's goes by what it binds and by its shape in recorded frames (2 x 52), not by watching it. The program takes the
+number in y as the seed of the point and for nothing else. Another port met 1 x 140,559 at the end of the airport's
+heist and found that an RTX 5070 runs no group of a direct dispatch from 65,536 in y on ([credits.md](credits.md)); that
+it was this program there is a second conclusion, from the shape of that call.
+
+So the layer folds such a dispatch into z (`indirect::fold`), and the translation puts the number together again
+(`emit/folded_groups.rs`): `(1, 140,559, 1)` runs as `(1, 46,853, 3)`, and the program reads `y | z << 16`. Every side is
+within what Direct3D 12 promises on every card.
+
+- Up to 65,535 in y nothing is folded, z is 0, and what the program leaves behind is the same to the bit.
+- Over that the numbers are others than the title's 0, 1, 2 and so on: each comes up once, and not in one row. So the points
+  are other random points, as many.
+- What does not divide is left out, at most one less than the folds: 140,949 points of 140,950. No group runs that was not
+  asked for, and nothing has to tell the program the true number.
+- A dispatch of more than 2^22 groups in all has its y held to that, never under 65,535: a count gone wild, of which such a
+  card ran nothing, would otherwise run whole. The log says so once.
+- The numbers of an indirect dispatch are in a record the card reads. They stay as they are: to fold them takes a pass and a
+  wait ahead of each. None of this program's is known; one over the limit would be named in the log by the look at one record
+  in two hundred (`indirect/watch.rs`).
