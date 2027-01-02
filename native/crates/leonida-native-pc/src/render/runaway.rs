@@ -12,7 +12,7 @@ use std::sync::OnceLock;
 
 const PARTICLES: u64 = 0x186d_e577_8eb5_55c8;
 /// The most groups along an axis, and of one dispatch: one of more than that is no count of anything.
-const AXIS: u32 = 65_535;
+pub(super) const AXIS: u32 = 65_535;
 const MOST: u64 = 1 << 20;
 
 /// Whether the dispatches of a compute program are held to it.
