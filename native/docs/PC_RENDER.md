@@ -2214,6 +2214,7 @@ called by the file it began in (never its folder). No thread is stopped for it, 
 | `LEONIDA_NATIVE_BVH_LOW_CORNERS=0` | on a card of 8 GB with memory to spare, structures for rays at Low have the engine's own room for the corners of moving objects, 1,048,576 a frame, and not Medium's 3,145,728 for 40 MiB of the card (`engine/bvh_pool.rs`); then cars can leave the reflections while others are near the camera |
 | `LEONIDA_NATIVE_BVH_LOW_ROOM=0` | on a card of 8 GB with memory to spare the structures for rays the engine builds itself may take 250 MiB at Low, as it has it, and not the larger console's 500 (`engine/bvh_pool.rs`); what finds no room is left out of the frame and built anew in the next, in a crowd up to 256 a frame. It is a limit, not memory in use. The log's line about structures says how much of it was counted, how many frames left some out and how many those were |
 | `LEONIDA_NATIVE_RENDER_SHORTCUTS=0` | a format's family is looked for in a list each time, and materials' constants are marked as taken 16 bytes at a time, not by a table and by whole words (`decode.rs`, `pool.rs`; the results are the same) |
+| `LEONIDA_NATIVE_BOOKS_ONCE=0` | a view of a texture of the files takes the books twice, and the round over the textures in the title's memory takes them once for all of them, as it was; by itself once, and 64 handles at a time, between which a thread blocked on the books is let in (`files.rs`, `view`, `look_over`) |
 | `LEONIDA_NATIVE_FILES_AGAIN=0` | every texture of the files is made anew; without this one that nobody has any more is the next of its shape for three seconds (`files_spares.rs`; the log's line about the files' textures counts them) |
 | `LEONIDA_NATIVE_FETCH_BACK=whole` | textures on their way back into the card's memory do not stop when the room runs out; `0`: none come back (so by itself on Intel's cards), `1`: they do |
 | `LEONIDA_NATIVE_FETCH_BACK_CALM=1` | they begin to come back only after the card was full, and not within five minutes after they last all had (`files_card.rs`, `MayBack`) |
@@ -2297,6 +2298,7 @@ called by the file it began in (never its folder). No thread is stopped for it, 
 | `LEONIDA_NATIVE_RENDER_LATE_FILES=<ms>` | every texture of the files comes so much later (to find work that does not wait for one) |
 | `LEONIDA_NATIVE_RENDER_LATE_FRAMES=<ms>` | the data of every frame is copied so much later (to find work that does not wait for it) |
 | `LEONIDA_NATIVE_BUSY_THREADS=0` | no line of which threads are busy ("Busy threads") |
+| `LEONIDA_NATIVE_LOCKS_HELD=1` | the log says every 15 s at the most how long the books and the jobs of the files' textures were held, and from which six places in the code longest (`slow.rs`, `Kept`) |
 | `LEONIDA_NATIVE_RENDER_LOOKS=1` | while a long frame goes on, the log gets the stacks of all threads ("Long frames") |
 | `LEONIDA_NATIVE_RENDER_WATCH=<width>x<height>x<format>` | logs every call, in every frame, that writes a texture of this size and format of the card's |
 
