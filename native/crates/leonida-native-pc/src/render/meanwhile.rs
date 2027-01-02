@@ -19,6 +19,8 @@ struct Counts {
     pages: u32,
     /// Bytes it read from files.
     read: u64,
+    /// New blocks of memory for reads of textures, their bytes, and the nanoseconds that took ([`super::files::new_blocks`]).
+    blocks: [u64; 3],
 }
 
 impl Counts {
@@ -44,6 +46,7 @@ impl Counts {
                 all: time(t[5]) + time(t[6]),
                 pages: memory.PageFaultCount,
                 read: files.ReadTransferCount,
+                blocks: super::files::new_blocks(),
             })
         }
     }
@@ -58,12 +61,18 @@ pub(super) struct Since {
     processors: usize,
     pages: u32,
     read: u64,
+    blocks: [u64; 3],
 }
 
 impl fmt::Display for Since {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Since { ours, others, processors, pages, read } = self;
-        write!(f, "this program had {ours:.1} of {processors} processors and others {others:.1}, {pages} pages were put in place for it, {} MiB read", read >> 20)
+        let Since { ours, others, processors, pages, read, blocks: [blocks, bytes, took] } = self;
+        write!(f, "this program had {ours:.1} of {processors} processors and others {others:.1}, {pages} pages were put in place for it, {} MiB read", read >> 20)?;
+        // (Where that is none, as in most frames, nothing is said.)
+        if *blocks == 0 {
+            return Ok(());
+        }
+        write!(f, ", {blocks} new blocks of memory for textures' reads with {:.1} MiB in {:.1} ms", *bytes as f64 / f64::from(1 << 20), *took as f64 / 1e6)
     }
 }
 
@@ -92,6 +101,7 @@ fn between(before: &Counts, now: &Counts, processors: usize) -> Option<Since> {
         processors,
         pages: now.pages.wrapping_sub(before.pages),
         read: now.read.saturating_sub(before.read),
+        blocks: std::array::from_fn(|n| now.blocks[n].saturating_sub(before.blocks[n])),
     })
 }
 
@@ -101,12 +111,14 @@ mod tests {
 
     #[test]
     fn the_processors_time_is_ours_others_and_nobodys() {
-        let before = Counts { ours: 1_000, idle: 50_000, all: 100_000, pages: u32::MAX - 1, read: 5 << 20 };
+        let before = Counts { ours: 1_000, idle: 50_000, all: 100_000, pages: u32::MAX - 1, read: 5 << 20, blocks: [7, 1 << 20, 5_000_000] };
         // Of sixteen processors four were ours, two others'.
-        let now = Counts { ours: 1_000 + 4_000, idle: 50_000 + 10_000, all: 100_000 + 16_000, pages: 8, read: 12 << 20 };
+        let now = Counts { ours: 1_000 + 4_000, idle: 50_000 + 10_000, all: 100_000 + 16_000, pages: 8, read: 12 << 20, blocks: [7, 1 << 20, 5_000_000] };
         let since = between(&before, &now, 16).unwrap();
-        assert_eq!(since, Since { ours: 4.0, others: 2.0, processors: 16, pages: 10, read: 7 << 20 });
+        assert_eq!(since, Since { ours: 4.0, others: 2.0, processors: 16, pages: 10, read: 7 << 20, blocks: [0; 3] });
         assert_eq!(since.to_string(), "this program had 4.0 of 16 processors and others 2.0, 10 pages were put in place for it, 7 MiB read");
+        let now = Counts { blocks: [10, (1 << 20) + (5 << 19), 6_300_000], ..now };
+        assert!(between(&before, &now, 16).unwrap().to_string().ends_with(", 7 MiB read, 3 new blocks of memory for textures' reads with 2.5 MiB in 1.3 ms"));
         assert_eq!(between(&now, &now, 16), None, "nothing was counted");
     }
 
