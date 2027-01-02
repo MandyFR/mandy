@@ -400,6 +400,33 @@ mod tests {
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
+    /// The logarithm of an opacity of nought is endless, and an exponent of nought times that is no number: `x == 0 ? 0 : x * r` keeps it away. Where such a
+    /// power is a factor of what a program writes, a driver must not be free to leave that question out. The pack's own have it strict.
+    ///
+    /// Followed through products and powers alone. A guard behind a sum, or behind branches that join, is not met, though a no-number gets through those as well: on
+    /// 2 January 2027 66 such were free, in the tiled lighting and in 9c4c292ae0e257c9.
+    #[test]
+    fn a_power_that_is_a_pictures_factor_is_strict() {
+        let mut met = 0;
+        let mut free: Vec<String> = Vec::new();
+        for s in ALL.iter().filter(|s| matches!(s.stage, Stage::Pixel | Stage::Quad)) {
+            let [guards, of_them_free] = Listing::of(s.code).guards_of_outputs();
+            met += guards;
+            if of_them_free != 0 {
+                free.push(format!("{:016x} {:?}: {of_them_free} of {guards}", s.hash, s.stage));
+            }
+        }
+        assert!(free.is_empty(), "guards in front of an output that a driver may leave out (`-Gis` and `@fused` in `shorter/list.rs`): {free:?}");
+        assert!(met > 0, "such guards are found");
+        // (Strict, and their `mad`s in one step all the same, as the pack's are.)
+        for s in ALL.iter().filter(|s| [0xe5e9_af2b_bd2c_006a, 0xe819_d0b3_1c21_3166, 0xf5dc_2be6_1fb3_6c88].contains(&s.hash)) {
+            let [guards, _] = Listing::of(s.code).guards_of_outputs();
+            assert!(guards >= 6, "{:016x} {:?}: {guards} guards are found", s.hash, s.stage);
+            let [mads, marked] = Listing::of(s.code).mads();
+            assert!(mads > 0 && marked == 0, "{:016x} {:?}: {marked} of {mads} `mad`s are marked", s.hash, s.stage);
+        }
+    }
+
     /// One stands in for a program that binds and hands on the same, on its own cards, unless it is off.
     #[test]
     fn it_takes_the_place_of_what_binds_the_same_alone() {
