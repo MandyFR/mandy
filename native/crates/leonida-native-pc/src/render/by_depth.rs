@@ -6,7 +6,7 @@
 //! earlier port; no such card was at hand here. NOTICE.md.)
 //!
 //! So a pack for these cards has such a form of the seven pixel programs they were seen to stop in, scenery that fades from one level of detail to the
-//! next (`leonida_native_pack::BY_DEPTH`, `emit::with_kills_by_depth`), and it stands in the place of the usual one behind a mesh program and where the
+//! next, and of two more that such a card was lost in (`leonida_native_pack::BY_DEPTH`, `emit::with_kills_by_depth`), and it stands in the place of the usual one behind a mesh program and where the
 //! pipeline allows it ([`fits`]). The test becomes *greater*: where nothing was drawn yet the depth is 0, which *greater or equal* would let pass. A
 //! pipeline that only tests and does not write (glass, decals) stays as it is: there surfaces of one depth lie on each other. With *greater* a surface
 //! that lies exactly on another one fails the test, so not every program can have this form.

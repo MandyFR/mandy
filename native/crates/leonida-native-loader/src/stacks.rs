@@ -2,8 +2,10 @@
 //! each thread's unwound stack as `module+rva` that many seconds after
 //! [`dump_stacks_on_schedule`], to find what a title waits on.
 
+use std::cell::RefCell;
 use std::ffi::c_void;
-use std::sync::OnceLock;
+use std::ops::Range;
+use std::sync::{Mutex, OnceLock};
 
 use windows_sys::Wdk::System::Threading::{
     NtQueryInformationThread, ThreadBasicInformation, ThreadQuerySetWin32StartAddress,
@@ -21,7 +23,14 @@ use windows_sys::Win32::System::Threading::{
     SuspendThread, THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION, THREAD_QUERY_LIMITED_INFORMATION, THREAD_SUSPEND_RESUME,
 };
 
-use crate::crash::{MAX_FRAMES, locate, unwind_into, within_limits};
+use crate::crash::{Held, MAX_FRAMES, WithinLimits, diagnostic_read, locate, unwind_by, within_limits};
+
+/// So much of a stack is copied at the most. (Some of the game's functions have more than 256 KiB on it.)
+const COPIED: usize = 512 << 10;
+
+/// Had by whoever stops a thread here: two that stop each other would never go on. It is taken before the stop, so nobody who has it is stopped by another
+/// one of us. (Others stop threads too, and do not ask for it: what puts an online session's hooks in has a lock of its own, and so may a mod.)
+static STOPS: Mutex<()> = Mutex::new(());
 
 /// Reads `LEONIDA_NATIVE_STACKS` and, if set, starts a thread that logs every
 /// thread's stack at each listed time (seconds from now).
@@ -99,34 +108,68 @@ impl Thread {
         name_of(self.handle)
     }
 
-    /// Where it is, and the return addresses of those that called, the innermost first. It is stopped for as long as that takes, some ten
-    /// microseconds. Nothing: it has ended.
+    /// Where it is, and the return addresses of those that called, the innermost first. It is stopped while its stack is copied, and no longer.
+    /// Nothing: it has ended.
     pub fn stack(&self, frames: &mut Vec<u64>) {
+        self.stack_by(within_limits(), frames);
+    }
+
+    /// [`Thread::stack`] by this unwinder; `None`: by the older one.
+    fn stack_by(&self, within: Option<WithinLimits>, frames: &mut Vec<u64>) {
+        thread_local! {
+            static ROOM: RefCell<Vec<u128>> = const { RefCell::new(Vec::new()) };
+        }
         frames.clear();
-        // (Nothing may allocate while it is stopped: it may be the one that has the heap's lock.)
         frames.reserve(MAX_FRAMES);
         // SAFETY: zeroed is a valid CONTEXT.
         let mut context = Aligned(unsafe { std::mem::zeroed() });
         context.0.ContextFlags = CONTEXT_FULL_AMD64;
-        // SAFETY: stops, reads and lets go on a thread that is not this one; between the two nothing allocates or takes a lock the thread could
-        // have besides the unwinder's own. One that is stopped has not ended, so its block is there: the base of its stack at +8, its limit
-        // (which moves as the stack grows) at +0x10.
+        ROOM.with_borrow_mut(|room| {
+            // (Written to, and not only asked for: else Windows would bring its pages while the thread is stopped.)
+            let bytes = room_for(within);
+            room.resize(bytes / size_of::<u128>(), 1);
+            // SAFETY: the bytes of these numbers.
+            let room = unsafe { std::slice::from_raw_parts_mut(room.as_mut_ptr().cast::<u8>(), bytes) };
+            if let Some(copy) = self.copied(&mut context, &mut room[..COPIED]) {
+                follow(within, &mut context, room, copy, frames);
+            }
+        });
+    }
+
+    /// Stops the thread, copies its registers and its stack from where it is, and lets it go on. Where in `room` the copy lies; `None`: it has ended.
+    ///
+    /// BETWEEN THE STOP AND THE GOING ON NOTHING MAY ALLOCATE, LOG, PANIC OR TAKE A LOCK. Whoever is stopped may have that very lock, and then both stand
+    /// for good. That goes for following the stack as well: to find whose code an address is Windows takes the lock of its table of modules, and a thread
+    /// that is just loading one has it. So the stack is copied here and followed by [`follow`].
+    fn copied(&self, context: &mut Aligned, room: &mut [u8]) -> Option<Range<usize>> {
+        let _alone = STOPS.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: stops and lets go on a thread that is not this one. Windows looks itself whether what is read there can be read.
         unsafe {
             if SuspendThread(self.handle) == u32::MAX {
-                return;
+                return None;
             }
-            if GetThreadContext(self.handle, &mut context.0) != 0 {
-                let (high, low) = (self.teb.add(1).read_volatile(), self.teb.add(2).read_volatile());
-                unwind_into(context.0, low, high, frames);
+            let (mut copy, mut ends) = (None, [0; 16]);
+            // (In the thread's block: the base of its stack at +8, its limit, which moves as the stack grows, at +0x10.)
+            if GetThreadContext(self.handle, &mut context.0) != 0 && diagnostic_read(self.teb as usize + 8, &mut ends) {
+                let [high, low] = [0, 8].map(|n| usize::from_le_bytes(std::array::from_fn(|i| ends[n + i])));
+                let at = context.0.Rsp as usize;
+                // (As far behind a boundary of 16 bytes as it is on the stack: the unwinder reads by 16 there.)
+                let from = at & 15;
+                let to = from.saturating_add(high.saturating_sub(at)).min(room.len());
+                let all = at >= low && room.get_mut(from..to).is_some_and(|room| diagnostic_read(at, room));
+                copy = Some(from..if all { to } else { from });
             }
             ResumeThread(self.handle);
+            copy
         }
     }
 
     /// The beginning of the function `address` lies in (or of the part of it that has unwind data of its own); itself if nobody knows.
     pub fn function(address: u64) -> u64 {
+        // (As when a stack is followed: what nobody holds is not read of.)
+        let Some(_held) = Held::of(address) else { return address };
         let mut image = 0;
-        // SAFETY: looks up the entry of the function table that covers the address; what is found stays with its module.
+        // SAFETY: looks up the entry of the function table that covers the address; what is found stays with its module, and that stays here.
         unsafe {
             let entry = RtlLookupFunctionEntry(address, &mut image, std::ptr::null_mut());
             if entry.is_null() { address } else { image + u64::from((*entry).BeginAddress) }
@@ -161,6 +204,35 @@ impl Drop for Thread {
         // SAFETY: we opened it.
         unsafe { CloseHandle(self.handle) };
     }
+}
+
+/// The bytes of room a look needs. The older unwinder (all that Windows 10 has) is not told where the copy ends: of a stack that was cut it reads on behind
+/// it, by as much as the function it is in has on the stack. So there is as much room again. (The game's largest functions have 384 KiB.)
+fn room_for(within: Option<WithinLimits>) -> usize {
+    if within.is_some() { COPIED } else { 2 * COPIED }
+}
+
+/// Follows a stack from where `context` was, by its `copy` in `room` alone: the thread has gone on, and nothing is there any more as it was. Nor does it
+/// keep its modules in the process, so each is held while it is read of.
+fn follow(within: Option<WithinLimits>, context: &mut Aligned, room: &mut [u8], copy: Range<usize>, frames: &mut Vec<u64>) {
+    let (copy, behind) = room[copy.start..].split_at_mut(copy.len());
+    let (was, is) = (context.0.Rsp, copy.as_ptr() as u64);
+    let mut end = was.saturating_add(copy.len() as u64);
+    if within.is_none() {
+        // (A return address of nought ends it. And what points further out on the stack than was copied is not to lead back to the stack itself.)
+        behind.fill(0);
+        end = end.saturating_add(behind.len() as u64);
+    }
+    let moved = |at: u64| if (was..end).contains(&at) { at - was + is } else { at };
+    // Some functions find what they put down by a register, and the registers of those further out lie on the stack themselves.
+    for word in copy.as_chunks_mut::<8>().0 {
+        *word = moved(u64::from_le_bytes(*word)).to_le_bytes();
+    }
+    let c = &mut context.0;
+    for register in [&mut c.Rsp, &mut c.Rbx, &mut c.Rbp, &mut c.Rsi, &mut c.Rdi, &mut c.R12, &mut c.R13, &mut c.R14, &mut c.R15] {
+        *register = moved(*register);
+    }
+    unwind_by(within, context.0, is as usize, is as usize + copy.len(), frames, true);
 }
 
 /// `NtGetNextThread` (windows-sys does not have it): opens the thread of a process that comes behind `before`, the first for none.
@@ -244,9 +316,10 @@ pub fn dump_stacks() {
 /// A line to each stack: who has it, and its places, the innermost first.
 fn where_all_are(mut says: impl FnMut(String)) {
     let threads = Thread::others();
-    // (All of them are looked at before anything is said of one: a name of a
-    // module takes the loader's lock, which one of those that stand still may
-    // have, and until then nothing here waits for it.)
+    // (All of them are looked at before anything is said of one, so that they
+    // are seen close to each other. To follow a stack and to name a module
+    // Windows is asked for its list of modules, which one of those that stand
+    // still may have. None is stopped by us while this waits for it.)
     let mut all: Vec<(Vec<u64>, Vec<(u32, String, usize)>)> = Vec::new();
     let mut frames = Vec::new();
     for thread in &threads {
@@ -347,6 +420,269 @@ mod tests {
         let (who, places) = both.split_once("\": ").expect("who, then the places");
         assert!(who.contains("a second that waits") || who.contains("a first that waits"), "{both}");
         assert!(both.contains("\"a second that waits\"") && places.contains(" < ") && places.starts_with("ntdll.dll+0x"), "{both}");
+    }
+
+    /// Whatever points into the stack points to the same place in its copy behind that, and everything else stays as it was.
+    #[test]
+    fn what_points_into_a_stack_points_into_its_copy() {
+        let was = 0x12_3456_7000u64;
+        let name: Vec<u16> = "ntdll.dll\0".encode_utf16().collect();
+        // SAFETY: a module that is always there. (In its first bytes there is no function: behind such a place the next one is the first word of the stack.)
+        let module = unsafe { GetModuleHandleW(name.as_ptr()) } as u64;
+        let words = [module + 0x20, was, was + 24, was + 32, was - 8, 0x3000].map(u64::to_le_bytes).concat();
+        let mut room = [0u128; 3];
+        // SAFETY: the bytes of these numbers.
+        let copy = unsafe { std::slice::from_raw_parts_mut(room.as_mut_ptr().cast::<u8>(), 48) };
+        copy.copy_from_slice(&words);
+        let is = copy.as_ptr() as u64;
+        // SAFETY: zeroed is a valid CONTEXT.
+        let mut context = Aligned(unsafe { std::mem::zeroed() });
+        let c = &mut context.0;
+        (c.Rip, c.Rsp, c.Rax) = (module + 0x10, was, was + 8);
+        for (n, register) in [&mut c.Rbx, &mut c.Rbp, &mut c.Rsi, &mut c.Rdi, &mut c.R12, &mut c.R13, &mut c.R14, &mut c.R15].into_iter().enumerate() {
+            *register = was + 47 + n as u64 % 2;
+        }
+        let mut frames = Vec::with_capacity(MAX_FRAMES);
+        follow(within_limits(), &mut context, copy, 0..48, &mut frames);
+        assert_eq!(copy, [module + 0x20, is, is + 24, is + 32, was - 8, 0x3000].map(u64::to_le_bytes).concat());
+        assert_eq!(frames, [module + 0x10, module + 0x20, is], "the first word of the copy is where it came from, and what is in no module ends it");
+        let c = &context.0;
+        // The last byte is still in it, and the one behind is not. (Nobody finds a frame by `rax`.)
+        assert_eq!([c.Rsp, c.Rbx, c.Rbp, c.Rsi, c.Rdi], [is, is + 47, was + 48, is + 47, was + 48]);
+        assert_eq!([c.R12, c.R13, c.R14, c.R15, c.Rax], [is + 47, was + 48, is + 47, was + 48, was + 8]);
+        // Of a stack that could not be copied there is the place alone.
+        frames.clear();
+        context.0.Rsp = was;
+        follow(within_limits(), &mut context, &mut [], 0..0, &mut frames);
+        assert_eq!(frames, [module + 0x10]);
+        // For the older unwinder what points behind the copy points behind it here too, where there is nothing.
+        let mut room = [[1u64; 2]; 4];
+        // SAFETY: the bytes of these numbers.
+        let room = unsafe { std::slice::from_raw_parts_mut(room.as_mut_ptr().cast::<u8>(), 64) };
+        let is = room.as_ptr() as u64;
+        for (within, points, behind) in [(within_limits(), was + 40, 1), (None, is + 40, 0)] {
+            room[..16].copy_from_slice(&[was + 40, was + 64].map(u64::to_le_bytes).concat());
+            follow(within, &mut context, room, 0..16, &mut frames);
+            assert_eq!(room[..16], [points, was + 64].map(u64::to_le_bytes).concat());
+            assert!(room[16..].as_chunks::<8>().0.iter().all(|word| u64::from_le_bytes(*word) == behind));
+            context.0.Rsp = was;
+        }
+    }
+
+    /// The unwinder of Windows 10 is not told where a stack ends, and of one that was cut it reads on behind the copy. There is room for that, and nothing in it.
+    #[test]
+    fn of_a_stack_that_was_cut_the_older_unwinder_finds_what_was_copied() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        /// 200 KiB of stack a call at the least.
+        #[inline(never)]
+        fn large(n: u32, stands: &dyn Fn()) -> u64 {
+            let mut much = [0u8; 200 << 10];
+            std::hint::black_box(&mut much);
+            let more = if n == 0 { stands(); 0 } else { large(n - 1, stands) };
+            more + u64::from(std::hint::black_box(&much)[n as usize])
+        }
+        in_a_process_of_its_own(|| {
+            let (says, hears) = std::sync::mpsc::channel();
+            let (go_on, waits) = std::sync::mpsc::channel::<()>();
+            let one = std::thread::Builder::new().stack_size(8 << 20).spawn(move || {
+                large(5, &|| {
+                    // SAFETY: a plain query.
+                    says.send(unsafe { GetCurrentThreadId() }).unwrap();
+                    waits.recv().unwrap();
+                })
+            });
+            let thread = Thread::open(hears.recv().unwrap()).expect("it is there");
+            let here = Thread::function(large as *const () as u64);
+            let bytes = room_for(None);
+            // (Behind it nothing can be read.)
+            // SAFETY: memory of our own.
+            let room = unsafe {
+                let room = VirtualAlloc(std::ptr::null(), bytes + 4096, MEM_RESERVE, PAGE_NOACCESS);
+                assert_eq!(VirtualAlloc(room, bytes, MEM_COMMIT, PAGE_READWRITE), room);
+                std::slice::from_raw_parts_mut(room.cast::<u8>(), bytes)
+            };
+            let mut frames = Vec::new();
+            for _ in 0..20 {
+                // (What is there from the look before.)
+                room.fill(1);
+                // SAFETY: zeroed is a valid CONTEXT.
+                let mut context = Aligned(unsafe { std::mem::zeroed() });
+                context.0.ContextFlags = CONTEXT_FULL_AMD64;
+                let copy = thread.copied(&mut context, &mut room[..COPIED]).expect("it has not ended");
+                assert_eq!(copy.end, COPIED, "it has more on its stack than is copied");
+                frames.clear();
+                follow(None, &mut context, room, copy, &mut frames);
+                LOOKED.fetch_add(1, SeqCst);
+            }
+            let places = || frames.iter().map(|&pc| locate(pc as usize)).collect::<Vec<_>>();
+            assert!(frames.iter().filter(|&&pc| Thread::function(pc) == here).count() > 1, "{:?}", places());
+            assert!(places().iter().all(|place| !place.starts_with("0x")), "{:?}", places());
+            // SAFETY: as above.
+            unsafe { VirtualFree(room.as_mut_ptr().cast(), 0, MEM_RELEASE) };
+            go_on.send(()).unwrap();
+            one.unwrap().join().unwrap();
+        });
+    }
+
+    /// What lies on the stack is found in the copy, by registers and by what was put down of them, and nothing of the stack itself is read any more.
+    #[test]
+    fn a_copied_stack_is_followed_when_the_thread_is_gone() {
+        #[inline(never)]
+        fn deep(n: u32, there: &std::sync::Barrier) -> u32 {
+            if n == 0 {
+                there.wait();
+                there.wait();
+                return 0;
+            }
+            std::hint::black_box(deep(n - 1, there)) + 1
+        }
+        let there = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let its = there.clone();
+        let (says, hears) = std::sync::mpsc::channel();
+        let one = std::thread::spawn(move || {
+            // SAFETY: a plain query.
+            says.send(unsafe { GetCurrentThreadId() }).unwrap();
+            deep(12, &its)
+        });
+        let id = hears.recv().unwrap();
+        there.wait();
+        let thread = Thread::others().into_iter().find(|t| t.id() == id).expect("it is among them");
+        // SAFETY: zeroed is a valid CONTEXT.
+        let mut context = Aligned(unsafe { std::mem::zeroed() });
+        context.0.ContextFlags = CONTEXT_FULL_AMD64;
+        let here = Thread::function(deep as *const () as u64);
+        let mut room = vec![0u128; COPIED / 16];
+        // SAFETY: the bytes of these numbers.
+        let room = unsafe { std::slice::from_raw_parts_mut(room.as_mut_ptr().cast::<u8>(), COPIED) };
+        let within = within_limits();
+        // (It may still be on its way out of the first wait; it stands in `deep` in any case.)
+        let copy = thread.copied(&mut context, room).expect("it has not ended");
+        there.wait();
+        assert_eq!(one.join().unwrap(), 12);
+        // The thread has ended, and its stack is gone. What was copied still says who called whom.
+        assert_eq!(copy.start, context.0.Rsp as usize & 15);
+        let mut frames = Vec::new();
+        follow(within, &mut context, room, copy, &mut frames);
+        let times = frames.iter().filter(|&&pc| Thread::function(pc) == here).count();
+        assert_eq!(times, 13, "{:?}", frames.iter().map(|&pc| locate(pc as usize)).collect::<Vec<_>>());
+    }
+
+    /// How many looks have ended.
+    static LOOKED: AtomicU32 = AtomicU32::new(0);
+
+    /// Runs `looks`, of which each one counts in [`LOOKED`], in a process of its own, which ends itself if it stands: nobody else could. The clock does not
+    /// tell that on a PC that is full of work. A thread nobody looks at does: it goes on while no look ends any more.
+    fn in_a_process_of_its_own(looks: impl FnOnce()) {
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+        use windows_sys::Win32::System::Threading::TerminateProcess;
+        const ALONE: &str = "LEONIDA_NATIVE_TEST_ALONE";
+        const STANDS: i32 = 77;
+        if std::env::var_os(ALONE).is_none() {
+            let name = std::thread::current().name().unwrap().to_owned();
+            let mut it = Command::new(std::env::current_exe().unwrap());
+            let mut it = it.args(["--exact", &name]).env(ALONE, "1").stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+            let began = Instant::now();
+            let ended = loop {
+                if let Some(ended) = it.try_wait().unwrap() {
+                    break ended;
+                }
+                if began.elapsed() > Duration::from_secs(20 * 60) {
+                    it.kill().unwrap();
+                    it.wait().unwrap();
+                    panic!("it did not end, and did not say that it stands");
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            };
+            assert_ne!(ended.code(), Some(STANDS), "one that looked and one that was looked at stood for good");
+            assert!(ended.success(), "{ended}");
+            return;
+        }
+        static BEATS: AtomicU32 = AtomicU32::new(0);
+        std::thread::spawn(|| {
+            let (mut before, mut same) = (0, 0);
+            loop {
+                BEATS.fetch_add(1, SeqCst);
+                std::thread::sleep(Duration::from_millis(10));
+                let now = LOOKED.load(SeqCst);
+                same = if now == before { same + 1 } else { 0 };
+                before = now;
+                if same == 1_000 {
+                    // SAFETY: this process, of which a thread is stopped for good.
+                    unsafe { TerminateProcess(GetCurrentProcess(), STANDS as u32) };
+                }
+            }
+        });
+        // (A new thread wants the loader's lock before it begins, and one that is stopped for good may have that.)
+        while BEATS.load(SeqCst) == 0 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        looks();
+    }
+
+    /// A thread that loads a module has the lock of Windows' table of modules now and then, and whoever follows a stack wants it too. Stopped and followed in
+    /// one, both stood for good: with so many looks in six starts of ten. (Followed afterwards through a module that was just leaving, it ended in a few starts
+    /// of a hundred or more; `what_nobody_holds_ends_the_way` sees that each time.)
+    #[test]
+    fn a_thread_that_loads_modules_is_looked_at_and_both_go_on() {
+        use std::sync::atomic::AtomicBool;
+        use windows_sys::Win32::Foundation::FreeLibrary;
+        use windows_sys::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
+        static ENOUGH: AtomicBool = AtomicBool::new(false);
+        in_a_process_of_its_own(|| {
+            let (says, hears) = std::sync::mpsc::channel();
+            let loads = std::thread::spawn(move || {
+                // SAFETY: a plain query.
+                says.send(unsafe { GetCurrentThreadId() }).unwrap();
+                // (One that hardly any program has: else it is only counted.)
+                let name: Vec<u16> = "msimg32.dll\0".encode_utf16().collect();
+                while !ENOUGH.load(SeqCst) {
+                    // SAFETY: a module of Windows' own, given back at once.
+                    unsafe {
+                        let module = LoadLibraryExW(name.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
+                        assert!(!module.is_null());
+                        FreeLibrary(module);
+                    }
+                }
+            });
+            let thread = Thread::open(hears.recv().unwrap()).expect("it is there");
+            let (mut frames, mut deep) = (Vec::new(), 0);
+            for _ in 0..10_000 {
+                thread.stack(&mut frames);
+                deep = deep.max(frames.len());
+                LOOKED.fetch_add(1, SeqCst);
+            }
+            ENOUGH.store(true, SeqCst);
+            loads.join().unwrap();
+            assert!(deep > 3, "{deep}: its stack was not followed");
+        });
+    }
+
+    /// Two that stop each other would both stand for good.
+    #[test]
+    fn two_that_look_at_each_other_both_go_on() {
+        static IDS: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+        in_a_process_of_its_own(|| {
+            let there = std::sync::Barrier::new(2);
+            let looks = |me: usize| {
+                // SAFETY: a plain query.
+                IDS[me].store(unsafe { GetCurrentThreadId() }, SeqCst);
+                there.wait();
+                let other = Thread::open(IDS[1 - me].load(SeqCst)).expect("it is there");
+                there.wait();
+                let (mut frames, mut deep) = (Vec::new(), 0);
+                for _ in 0..10_000 {
+                    other.stack(&mut frames);
+                    deep = deep.max(frames.len());
+                    LOOKED.fetch_add(1, SeqCst);
+                }
+                assert!(deep > 3, "{deep}: its stack was not followed");
+            };
+            std::thread::scope(|scope| {
+                scope.spawn(|| looks(0));
+                scope.spawn(|| looks(1));
+            });
+        });
     }
 
     #[test]

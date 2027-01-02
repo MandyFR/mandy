@@ -1008,9 +1008,12 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
             asked.last = done.is_ok().then_some(false);
             done
         })();
-        clock::part("sharpening");
         drop(one);
         if done.is_ok() {
+            // (By a name of its own: it was told of as the sharpening, which comes behind it.)
+            if neural::may_record() {
+                clock::part("DLSS 5");
+            }
             let picture = neural::Picture {
                 output: between.as_ref().unwrap_or(&out.resource),
                 depth: &depth.resource,
@@ -1024,6 +1027,7 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
             };
             neural::record(&renderer.device, ngx, list, &picture);
         }
+        clock::part("sharpening");
         match &between {
             Some(between) if done.is_ok() => sharpen::record(&renderer.device, list, between, &out, output, hdr),
             Some(between) => turn(list, between, Is::Written, Is::Home),
@@ -1283,7 +1287,7 @@ mod tests {
     fn each_library_records_under_its_own_name() {
         let source = include_str!("dlss.rs").replace("\r\n", "\n");
         let source = &source[..source.find("\nmod tests {").expect("the tests")];
-        for (call, name, sites) in [("context.record(", "\"FSR\"", 1), ("xess::record(", "\"XeSS\"", 1), ("(ngx.evaluate)(", "\"DLSS\"", 1), ("sharpen::record(", "\"sharpening\"", 2)] {
+        for (call, name, sites) in [("context.record(", "\"FSR\"", 1), ("xess::record(", "\"XeSS\"", 1), ("(ngx.evaluate)(", "\"DLSS\"", 1), ("neural::record(", "\"DLSS 5\"", 1), ("sharpen::record(", "\"sharpening\"", 2)] {
             let calls: Vec<usize> = source.match_indices(call).map(|(at, _)| at).collect();
             assert_eq!(calls.len(), sites, "{call} another place where it records");
             for at in calls {
