@@ -5,7 +5,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read as _, Seek, SeekFrom, Write};
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
@@ -15,9 +14,12 @@ use leonida_native_shader::emit::handed::{self, Value};
 use leonida_native_shader::emit::{self, HostShader, packed};
 use leonida_native_shader::{Container, FourCC, HwStage, NativeProgram, RootType};
 
+pub mod again;
 pub mod bindings;
 pub mod count;
 mod ours;
+
+use again::guarded;
 
 const TAG: &[u8; 8] = b"LNPACK02";
 const HEAD: u64 = 16;
@@ -301,18 +303,6 @@ fn native(container: &[u8]) -> Result<NativeProgram, String> {
     let part = c.part(FourCC::DXIL).ok_or("no program in it")?;
     let all = leonida_native_shader::native_programs(part.data).map_err(|e| e.to_string())?;
     all.into_iter().find(|p| matches!(p.stage, HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms)).ok_or_else(|| "no program of a stage the renderer has".to_owned())
-}
-
-/// Runs a step of the converter for the program of `container`; a panic in it is that program's fault alone. It is said here, with the program's name: not
-/// everybody hands the error on (there is another way for some, and a question may be answered with the more careful of two answers).
-fn guarded<T>(container: &[u8], f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
-    catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|e| {
-        let said = e.downcast_ref::<String>().map(String::as_str).or_else(|| e.downcast_ref::<&str>().copied());
-        let why = format!("the converter gave up: {}", said.unwrap_or("no reason"));
-        // (`eprintln!` would panic itself where nobody reads it any more, and end the whole making.)
-        let _ = writeln!(std::io::stderr(), "program {:016x}: {why}", hash(container));
-        Err(why)
-    })
 }
 
 /// Runs `f` with what a program names at fixed places of its tables in the root signature, or with all of it behind the tables' lists: the
@@ -1607,9 +1597,10 @@ mod tests {
     #[test]
     fn a_step_that_gives_up_for_the_test_below() {
         if std::env::var_os("LEONIDA_TEST_GIVES_UP").is_some() {
-            std::panic::set_hook(Box::new(|_| {}));
             assert!(!guarded(b"a program", || -> Result<bool, String> { panic!("on {}", "purpose") }).unwrap_or(false));
             assert!(guarded(b"another", || Ok(true)).unwrap());
+            // (And one that is in no step.)
+            assert!(std::panic::catch_unwind(|| panic!("behind the steps")).is_err());
         }
     }
 
@@ -1622,7 +1613,41 @@ mod tests {
         let said = String::from_utf8_lossy(&ended.stderr);
         let of_it: Vec<&str> = said.lines().filter(|line| line.starts_with("program ")).collect();
         assert!(ended.status.success(), "{said}");
-        assert_eq!(of_it, [format!("program {:016x}: the converter gave up: on purpose", hash(b"a program"))]);
+        let [first, second] = of_it[..] else { panic!("{said}") };
+        let whose = format!("program {:016x}: the converter gave up", hash(b"a program"));
+        assert!(first.starts_with(&format!("{whose} at ")) && first.contains("lib.rs:") && first.contains(": on purpose"), "{first}");
+        assert!(second.starts_with(&format!("{whose} twice, at ")) && second.contains("lib.rs:") && second.contains(": on purpose"), "{second}");
+        // Those two are said once. Any other panic of the thread is printed as ever: it may be the last word of a maker that dies.
+        assert!(said.matches("panicked at").count() == 1 && said.contains("behind the steps"), "{said}");
+    }
+
+    /// A pack in the making of which the converter gives up once is the pack it would have been; what it gives up at twice is missing, with the place.
+    #[test]
+    fn a_pack_is_the_same_behind_one_panic_and_without_the_program_behind_two() {
+        let _one = one_card();
+        let containers: Vec<(u64, Vec<u8>)> = (1..=5).map(|n| (n, format!("container {n} of the test of two tries").into_bytes())).collect();
+        let made_with = |panics: usize| {
+            let at = Folder::new(&format!("again-{panics}"));
+            let (out, tries) = (at.0.join("render.pack"), AtomicUsize::new(0));
+            let of_one = |hash: u64, container: &[u8]| {
+                let code = guarded(container, || {
+                    assert!(hash != 3 || tries.fetch_add(1, Relaxed) >= panics, "on purpose");
+                    Ok(container.repeat(3))
+                });
+                vec![code.map(|code| one(hash, Stage::Compute, &code)).map_err(|why| Missing { hash, stage: Some(Stage::Compute), why })]
+            };
+            let went = make_of(&containers, CARD, None, &[], &at.0, &out, 1, &|_| Ok(()), &|_| (), &of_one).unwrap();
+            (std::fs::read(&out).unwrap(), went, tries.into_inner())
+        };
+        let (usual, went, tries) = made_with(0);
+        assert_eq!((went.missing.len(), went.made[Stage::Compute as usize], tries), (0, 5, 1));
+        let (again, went, tries) = made_with(1);
+        assert_eq!((went.missing.len(), went.made[Stage::Compute as usize], tries), (0, 5, 2), "{:?}", went.missing);
+        assert!(again == usual, "another pack behind a panic");
+        let (_, went, tries) = made_with(2);
+        let [missing] = &went.missing[..] else { panic!("{:?}", went.missing) };
+        assert_eq!((missing.hash, went.made[Stage::Compute as usize], tries), (3, 4, 2));
+        assert!(missing.why.contains("twice") && missing.why.contains("lib.rs:"), "{}", missing.why);
     }
 
     /// Nor does it end anything that the log cannot be written any more: whoever read it has gone.
