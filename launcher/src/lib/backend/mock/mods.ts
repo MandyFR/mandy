@@ -1,5 +1,15 @@
 import catalogue from '../../../../src-tauri/catalogue/mods.json'
-import type { ModAnswer, ModClash, ModKind, ModSheet, ModStatus, ModTexts, ModWaits, ModsReport, OwnKeyUse } from '../types'
+import type {
+  ModAnswer,
+  ModClash,
+  ModKind,
+  ModSheet,
+  ModStatus,
+  ModTexts,
+  ModWaits,
+  ModsReport,
+  OwnKeyUse,
+} from '../types'
 
 const text = (en: string): ModTexts => ({ en, fr: en, de: en, es: en, pt: en, ru: en })
 
@@ -173,6 +183,8 @@ export function lookAt(path: string, folder: string): ModAnswer {
     ],
     left: ['README.md', 'LICENSE.txt'],
     replaces: null,
+    removed: [],
+    stays: [],
     listed: null,
     digest: name,
   }

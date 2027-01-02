@@ -108,11 +108,7 @@
   const profiles = $derived(mods.report?.profiles)
   const profilesUseful = $derived(
     mods.report !== null &&
-      (!profiles ||
-        profiles.pending ||
-        profiles.active !== 'Default' ||
-        profiles.saved.length > 0 ||
-        here > 0),
+      (!profiles || profiles.pending || profiles.active !== 'Default' || profiles.saved.length > 0 || here > 0),
   )
 
   /** What is said where there is nothing to show. */
@@ -320,7 +316,12 @@
 <div class="mods">
   <div class="head">
     <PageTitle text={t('mods.title')} animate={motion.animate} />
-    <p class="sum" class:warn={blocked === 'running' || (without && blocked !== 'no-exe')} data-testid="mods-summary" aria-live="polite">
+    <p
+      class="sum"
+      class:warn={blocked === 'running' || (without && blocked !== 'no-exe')}
+      data-testid="mods-summary"
+      aria-live="polite"
+    >
       {#if blocked === 'no-exe'}
         {t('mods.summary.no_exe')}
       {:else if blocked === 'running'}

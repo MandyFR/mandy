@@ -4,7 +4,8 @@ import { isNumber, isOn, kindOf, switched } from './modSettings'
 const setting = (key: string, value: string) => ({ section: '', key, nth: 0, value })
 
 test('what a value looks like says how it is shown; 1 and 0 are a switch where the name asks', () => {
-  for (const value of ['true', 'False', 'ON', 'no', 'Enabled']) expect(kindOf(setting('x', value)), value).toBe('switch')
+  for (const value of ['true', 'False', 'ON', 'no', 'Enabled'])
+    expect(kindOf(setting('x', value)), value).toBe('switch')
   for (const key of ['Enabled', 'bLog', 'ShowMap', 'auto_update', 'hud_visible']) {
     expect(kindOf(setting(key, '1')), key).toBe('switch')
     expect(kindOf(setting(key, '2')), key).toBe('number')

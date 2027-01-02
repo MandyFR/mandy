@@ -36,11 +36,12 @@ use std::{
     fs::{self, File},
     io::{Read, Seek, SeekFrom},
     path::{Component, Path, PathBuf},
-    sync::OnceLock,
+    sync::{Mutex, MutexGuard, OnceLock, PoisonError},
 };
 
 use anyhow::{Context, Result, anyhow, ensure};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 use zip::ZipArchive;
 
@@ -877,6 +878,158 @@ fn stage(source: impl Read, parent: &Path, rel: &str) -> Result<(NamedTempFile, 
     Ok((output, sha))
 }
 
+/// Where the files of a mod go.
+struct Layout {
+    files: Vec<(Source, PathBuf)>,
+    /// What the record says of the settings that are there and stay.
+    settings_kept: Vec<Written>,
+}
+
+/// Lays the checked `downloads` of `entry` out in `dir`: refused where a file is in the way that the launcher did not write for this mod (`previous`).
+/// `off`: the mod is turned off, its files beside their places.
+fn lay_out(entry: &Mod, dir: &Path, manifest: &Manifest, downloads: &mut [Verified], off: bool) -> Result<Layout> {
+    let previous = manifest.mods.get(&entry.id);
+    let mut plan: Vec<(Source, String)> = Vec::new();
+    for (at, (asset, download)) in entry.assets.iter().zip(downloads.iter_mut()).enumerate() {
+        match &mut download.archive {
+            Some(archive) => {
+                let files = archive_files(archive)?;
+                for (index, to) in map_archive(&files, &asset.files, &asset.name)? {
+                    plan.push((Source::Member(at, index), to));
+                }
+            }
+            None => plan.push((Source::Whole(at), asset.to.clone().unwrap_or_else(|| asset.name.clone()))),
+        }
+    }
+    // A settings file that is there already is the player's: it stays as it is, and stays in the record if it was in it.
+    let mut settings_kept = Vec::new();
+    for (index, setting) in entry.settings.iter().enumerate() {
+        let rel = safe_relative(&setting.to)?;
+        if fs::symlink_metadata(dir.join(&rel)).is_ok() {
+            let path = slashed(&rel);
+            let known = previous.iter().flat_map(|installed| &installed.files).find(|file| file.path == path);
+            settings_kept.extend(known.cloned());
+        } else {
+            plan.push((Source::Setting(index), setting.to.clone()));
+        }
+    }
+    let mut seen = BTreeSet::new();
+    let mut planned = Vec::new();
+    for (source, to) in plan {
+        let rel = safe_relative(&to)?;
+        let key = slashed(&rel).to_lowercase();
+        ensure!(key != MANIFEST && key != order::FILE, "{} would replace a file of the launcher's: nothing was written", entry.name);
+        ensure!(seen.insert(key), "{} puts two files at {to}: nothing was written", entry.name);
+        planned.push((source, rel));
+    }
+
+    // Nothing the launcher did not write for this mod is replaced.
+    let own: BTreeSet<String> = previous
+        .iter()
+        .flat_map(|installed| installed.files.iter().map(|file| file.path.to_lowercase()))
+        .collect();
+    let others: BTreeSet<String> = manifest
+        .mods
+        .iter()
+        .filter(|(id, _)| **id != entry.id)
+        .flat_map(|(_, installed)| installed.files.iter().map(|file| file.path.to_lowercase()))
+        .collect();
+    // Settings the player changed are theirs, whoever brought the file: they stay.
+    planned.retain(|(_, rel)| {
+        let (name, target) = (slashed(rel), dir.join(rel));
+        let known = previous.iter().flat_map(|installed| &installed.files).find(|file| file.path.eq_ignore_ascii_case(&name));
+        let Some(file) = known.filter(|file| options::stays(&name) && target.is_file() && !import::is_as_written(&target, file)) else {
+            return true;
+        };
+        settings_kept.push(Written { setting: true, ..file.clone() });
+        false
+    });
+    for (_, rel) in &planned {
+        let key = slashed(rel).to_lowercase();
+        ensure!(
+            !others.contains(&key),
+            "[other-mod] {} is another mod's file: nothing was written. Remove that mod first.",
+            slashed(rel)
+        );
+        let target = place(dir, rel);
+        if fs::symlink_metadata(&target).is_ok() {
+            ensure!(
+                own.contains(&key) && target.is_file() && (off || target == dir.join(rel)),
+                "{} is already in the mods folder and the launcher did not put it there for {}: nothing was written",
+                slashed(rel),
+                entry.name
+            );
+        }
+    }
+    Ok(Layout { files: planned, settings_kept })
+}
+
+/// What installing a mod does to the files of the mods folder.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Changes {
+    pub added: Vec<String>,
+    pub replaced: Vec<String>,
+    /// The player changed them, or may have: they stay.
+    pub kept: Vec<String>,
+    /// The new version no longer has them.
+    pub removed: Vec<String>,
+    /// Names all of it, with the version: what is installed after the player said yes is this and nothing else.
+    pub digest: String,
+}
+
+/// What [`install`] would do with these downloads, which are checked first. Nothing is written.
+pub fn changes(entry: &Mod, dir: &Path, fetch: &mut dyn FnMut(&Asset) -> Result<File>) -> Result<Changes> {
+    let manifest = load_manifest(dir)?;
+    let off = status_of(entry, dir, &manifest).off;
+    let mut downloads = Vec::new();
+    for asset in &entry.assets {
+        downloads.push(check_download(asset, fetch(asset)?)?);
+    }
+    let layout = lay_out(entry, dir, &manifest, &mut downloads, off)?;
+    let mut changes = Changes { kept: layout.settings_kept.into_iter().map(|file| file.path).collect(), ..Changes::default() };
+    for (_, rel) in &layout.files {
+        let list = if fs::symlink_metadata(place(dir, rel)).is_ok() { &mut changes.replaced } else { &mut changes.added };
+        list.push(slashed(rel));
+    }
+    let stays: BTreeSet<String> = changes.added.iter().chain(&changes.replaced).chain(&changes.kept).map(|path| path.to_lowercase()).collect();
+    for file in manifest.mods.get(&entry.id).iter().flat_map(|installed| &installed.files) {
+        let path = place(dir, &safe_relative(&file.path)?);
+        if stays.contains(&file.path.to_lowercase()) || fs::symlink_metadata(&path).is_err() {
+            continue;
+        }
+        let list = if import::is_as_written(&path, file) { &mut changes.removed } else { &mut changes.kept };
+        list.push(file.path.clone());
+    }
+    for list in [&mut changes.added, &mut changes.replaced, &mut changes.kept, &mut changes.removed] {
+        list.sort();
+    }
+    let all = serde_json::to_vec(&(&entry.id, &entry.version, &changes))?;
+    changes.digest = format!("{:x}", Sha256::digest(&all));
+    Ok(changes)
+}
+
+/// The downloads of the mod whose [`changes`] the player is shown, until they answer.
+static HELD: Mutex<Option<(String, Vec<File>)>> = Mutex::new(None);
+
+fn held() -> MutexGuard<'static, Option<(String, Vec<File>)>> {
+    HELD.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Keeps the downloads of mod `id` for [`held_for`]; `None` lets go of what is kept.
+pub fn hold(files: Option<(String, Vec<File>)>) {
+    *held() = files;
+}
+
+/// The downloads of mod `entry` that were kept, where they still do in `dir` what was shown (`digest`).
+pub fn held_for(entry: &Mod, dir: &Path, digest: &str) -> Result<Vec<File>> {
+    const SINCE: &str = "[mod-since] This is no longer what was shown: nothing was written";
+    let (_, files) = held().take().filter(|(id, _)| *id == entry.id).context(SINCE)?;
+    let mut again = files.iter().map(File::try_clone);
+    let now = changes(entry, dir, &mut |_| Ok(again.next().context("A file of the mod is missing")??))?;
+    ensure!(now.digest == digest, SINCE);
+    Ok(files)
+}
+
 /// [`write_mod`]; a mod that is off is on for the time of it, its files being replaced at their place, then off again.
 pub fn install(entry: &Mod, dir: &Path, fetch: &mut dyn FnMut(&Asset) -> Result<File>) -> Result<Vec<String>> {
     let now = || load_manifest(dir).map(|manifest| status_of(entry, dir, &manifest));
@@ -913,81 +1066,10 @@ fn write_mod(entry: &Mod, dir: &Path, fetch: &mut dyn FnMut(&Asset) -> Result<Fi
         downloads.push(check_download(asset, fetch(asset)?)?);
     }
 
-    // 2. Where each file goes.
-    let mut plan: Vec<(Source, String)> = Vec::new();
-    for (at, (asset, download)) in entry.assets.iter().zip(downloads.iter_mut()).enumerate() {
-        match &mut download.archive {
-            Some(archive) => {
-                let files = archive_files(archive)?;
-                for (index, to) in map_archive(&files, &asset.files, &asset.name)? {
-                    plan.push((Source::Member(at, index), to));
-                }
-            }
-            None => plan.push((Source::Whole(at), asset.to.clone().unwrap_or_else(|| asset.name.clone()))),
-        }
-    }
-    // A settings file that is there already is the player's: it stays as it is, and stays in the record if it was in it.
-    let mut settings_kept = Vec::new();
-    for (index, setting) in entry.settings.iter().enumerate() {
-        let rel = safe_relative(&setting.to)?;
-        if fs::symlink_metadata(dir.join(&rel)).is_ok() {
-            let path = slashed(&rel);
-            let known = previous.iter().flat_map(|installed| &installed.files).find(|file| file.path == path);
-            settings_kept.extend(known.cloned());
-        } else {
-            plan.push((Source::Setting(index), setting.to.clone()));
-        }
-    }
-    let mut seen = BTreeSet::new();
-    let mut planned = Vec::new();
-    for (source, to) in plan {
-        let rel = safe_relative(&to)?;
-        let key = slashed(&rel).to_lowercase();
-        ensure!(key != MANIFEST && key != order::FILE, "{} would replace a file of the launcher's: nothing was written", entry.name);
-        ensure!(seen.insert(key), "{} puts two files at {to}: nothing was written", entry.name);
-        planned.push((source, rel));
-    }
+    // 2. Where each file goes, and nothing the launcher did not write for this mod is replaced.
+    let Layout { files: planned, settings_kept } = lay_out(entry, dir, &manifest, &mut downloads, false)?;
 
-    // 3. Nothing the launcher did not write for this mod is replaced.
-    let own: BTreeSet<String> = previous
-        .iter()
-        .flat_map(|installed| installed.files.iter().map(|file| file.path.to_lowercase()))
-        .collect();
-    let others: BTreeSet<String> = manifest
-        .mods
-        .iter()
-        .filter(|(id, _)| **id != entry.id)
-        .flat_map(|(_, installed)| installed.files.iter().map(|file| file.path.to_lowercase()))
-        .collect();
-    // Settings the player changed are theirs, whoever brought the file: they stay.
-    planned.retain(|(_, rel)| {
-        let (name, target) = (slashed(rel), dir.join(rel));
-        let known = previous.iter().flat_map(|installed| &installed.files).find(|file| file.path.eq_ignore_ascii_case(&name));
-        let Some(file) = known.filter(|file| options::stays(&name) && target.is_file() && !import::is_as_written(&target, file)) else {
-            return true;
-        };
-        settings_kept.push(Written { setting: true, ..file.clone() });
-        false
-    });
-    for (_, rel) in &planned {
-        let key = slashed(rel).to_lowercase();
-        ensure!(
-            !others.contains(&key),
-            "[other-mod] {} is another mod's file: nothing was written. Remove that mod first.",
-            slashed(rel)
-        );
-        let target = place(dir, rel);
-        if fs::symlink_metadata(&target).is_ok() {
-            ensure!(
-                own.contains(&key) && target.is_file() && target == dir.join(rel),
-                "{} is already in the mods folder and the launcher did not put it there for {}: nothing was written",
-                slashed(rel),
-                entry.name
-            );
-        }
-    }
-
-    // 4. Staged beside their place, inside the mods folder, then moved in.
+    // 3. Staged beside their place, inside the mods folder, then moved in.
     fs::create_dir_all(dir).with_context(|| format!("Creating {}", dir.display()))?;
     let root = fs::canonicalize(dir)?;
     let mut made: Vec<PathBuf> = Vec::new();
@@ -1030,7 +1112,7 @@ fn write_mod(entry: &Mod, dir: &Path, fetch: &mut dyn FnMut(&Asset) -> Result<Fi
         }
     };
 
-    // 5. An update's files that the new version no longer has go, if unchanged.
+    // 4. An update's files that the new version no longer has go, if unchanged.
     let new_paths: BTreeSet<String> = staged
         .iter()
         .map(|(rel, ..)| slashed(rel).to_lowercase())
@@ -1800,6 +1882,55 @@ mod tests {
         assert_eq!(report_for(&[plugin.clone()], temp.path()).unwrap().mods[0].missing_needs, ["ViceHook.dll"]);
         fs::write(temp.path().join("ViceHook.dll"), b"hook").unwrap();
         assert!(report_for(&[plugin], temp.path()).unwrap().mods[0].missing_needs.is_empty());
+    }
+
+    /// What the player is shown before an update is what the update then does, and an update of something else since is refused.
+    #[test]
+    fn an_update_says_first_what_it_adds_replaces_keeps_and_removes() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let old = entry("sample", vec![
+            file_asset("a.dll", b"one", "a.dll"),
+            file_asset("a.ini", b"[a]\nx=1\n", "a.ini"),
+            file_asset("old.txt", b"old", "old.txt"),
+            file_asset("mine.txt", b"mine", "mine.txt"),
+        ]);
+        let given: &[(&str, &[u8])] = &[("a.dll", b"one"), ("a.ini", b"[a]\nx=1\n"), ("old.txt", b"old"), ("mine.txt", b"mine")];
+        install(&old, dir, &mut Served::new(given).fetch()).unwrap();
+        fs::write(dir.join("a.ini"), "[a]\nx=2\n").unwrap();
+        fs::write(dir.join("mine.txt"), "changed").unwrap();
+        let mut new = entry("sample", vec![
+            file_asset("a.dll", b"two", "a.dll"),
+            file_asset("a.ini", b"[a]\nx=3\n", "a.ini"),
+            file_asset("b.txt", b"b", "b.txt"),
+        ]);
+        new.version = "v2".into();
+        let given: &[(&str, &[u8])] = &[("a.dll", b"two"), ("a.ini", b"[a]\nx=3\n"), ("b.txt", b"b")];
+        let look = || changes(&new, dir, &mut Served::new(given).fetch()).unwrap();
+        for off in [false, true] {
+            switch::set(dir, &["a.dll".to_owned()], !off).unwrap();
+            let before = listing(dir);
+            let seen = look();
+            assert_eq!(listing(dir), before, "nothing is written");
+            assert_eq!((&seen.added[..], &seen.replaced[..]), (&["b.txt".to_owned()][..], &["a.dll".to_owned()][..]), "off: {off}");
+            assert_eq!((&seen.kept[..], &seen.removed[..]), (&["a.ini".to_owned(), "mine.txt".to_owned()][..], &["old.txt".to_owned()][..]));
+        }
+
+        let files = || new.assets.iter().map(Served::new(given).fetch()).collect::<Result<Vec<_>>>().unwrap();
+        let seen = look();
+        hold(Some(("sample".into(), files())));
+        fs::write(dir.join("old.txt"), "changed meanwhile").unwrap();
+        assert!(held_for(&new, dir, &seen.digest).unwrap_err().to_string().starts_with("[mod-since]"));
+        assert!(held_for(&new, dir, &seen.digest).is_err(), "they are let go of");
+
+        let seen = look();
+        hold(Some(("sample".into(), files())));
+        let mut held = held_for(&new, dir, &seen.digest).unwrap().into_iter();
+        let kept = install(&new, dir, &mut |_| held.next().context("one more")).unwrap();
+        assert_eq!(kept, ["old.txt", "mine.txt"]);
+        assert_eq!(fs::read(dir.join("a.dll.disabled")).unwrap(), b"two");
+        assert_eq!(fs::read_to_string(dir.join("a.ini")).unwrap(), "[a]\nx=2\n");
+        assert!(dir.join("b.txt").is_file());
     }
 
     /// The page can offer to install ViceHook with the plugin that needs it.

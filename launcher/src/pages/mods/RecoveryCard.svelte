@@ -49,7 +49,9 @@
       <li>
         <span class="what" id="recovery-undo">
           {t('mods.recovery.undo')}
-          <span class="how">{undo ? t(CHANGE_TEXT[undo.what], { name: undo.name }) : t('mods.recovery.undo_none')}</span>
+          <span class="how">
+            {undo ? t(CHANGE_TEXT[undo.what], { name: undo.name }) : t('mods.recovery.undo_none')}
+          </span>
         </span>
         <Button
           variant="ghost"

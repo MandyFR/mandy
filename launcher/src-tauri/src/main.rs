@@ -712,25 +712,78 @@ fn install_downloaded(
     mods::install(entry, dir, &mut |_| files.next().context("A file of the mod was not downloaded"))
 }
 
-/// Installs, updates or repairs a mod of the catalogue: its release files downloaded on this click only, each checked
-/// against the catalogue's size and SHA-256 before anything is written (`mods::install`).
+/// A mod of the catalogue that can be downloaded.
+fn offered(id: &str) -> Result<&'static mods::Mod> {
+    let entry = mods::find(id)?;
+    ensure!(!entry.withdrawn, "{} is no longer offered by the launcher", entry.name);
+    ensure!(!entry.pending(), "{} has no checked SHA-256 yet: the launcher does not download it", entry.name);
+    Ok(entry)
+}
+
+/// Downloads a file of mod `id` to where nobody finds it; the window is told how far it is.
+fn downloads_of(app: &AppHandle, id: &str) -> Result<impl FnMut(&mods::Asset) -> Result<fs::File>> {
+    use tauri::Emitter;
+    let (client, app, id) = (runtimes::client()?, app.clone(), id.to_owned());
+    Ok(move |asset: &mods::Asset| {
+        let mut shown = |bytes, total| {
+            let _ = app.emit("mod-progress", ModProgress { id: id.clone(), bytes, total });
+        };
+        runtimes::fetch(&client, &asset.url, &asset.name, tempfile::tempfile()?, &mut shown).map_err(runtimes::told_offline)
+    })
+}
+
+/// Before an update or a repair: downloads and checks the mod, and says which files of the mods folder change. Nothing is written; the downloads
+/// wait for the answer, [`install_mod`] with this digest or [`forget_mod_changes`].
 #[tauri::command]
-async fn install_mod(app: AppHandle, state: State<'_, Launcher>, leonida_exe: PathBuf, id: String) -> Reply<mods::Outcome> {
+async fn mod_changes(app: AppHandle, state: State<'_, Launcher>, leonida_exe: PathBuf, id: String) -> Reply<mods::Changes> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || {
+        reply((|| {
+            let _operation =
+                state.operations.try_lock().map_err(|_| anyhow::anyhow!("An installation is already in progress"))?;
+            ensure_mods_free(&state)?;
+            mods::hold(None);
+            let (dir, entry) = (mods_folder(&leonida_exe)?, offered(&id)?);
+            let files = entry.assets.iter().map(downloads_of(&app, &id)?).collect::<Result<Vec<_>>>()?;
+            let mut again = files.iter().map(fs::File::try_clone);
+            let changes = mods::changes(entry, &dir, &mut |_| Ok(again.next().context("A file of the mod was not downloaded")??))?;
+            mods::hold(Some((id, files)));
+            Ok(changes)
+        })())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// The player said no to what [`mod_changes`] showed.
+#[tauri::command]
+fn forget_mod_changes() {
+    mods::hold(None);
+}
+
+/// Installs, updates or repairs a mod of the catalogue: its release files downloaded on this click only, or those [`mod_changes`] showed (`digest`),
+/// each checked against the catalogue's size and SHA-256 before anything is written (`mods::install`).
+#[tauri::command]
+async fn install_mod(
+    app: AppHandle,
+    state: State<'_, Launcher>,
+    leonida_exe: PathBuf,
+    id: String,
+    digest: Option<String>,
+) -> Reply<mods::Outcome> {
     let state = state.inner().clone();
     async_runtime::spawn_blocking(move || {
         reply(mod_operation(&state, &leonida_exe, |dir| {
             use mods::history::{What, change, of_mod};
-            use tauri::Emitter;
-            let entry = mods::find(&id)?;
-            ensure!(!entry.withdrawn, "{} is no longer offered by the launcher", entry.name);
-            ensure!(!entry.pending(), "{} has no checked SHA-256 yet: the launcher does not download it", entry.name);
-            let client = runtimes::client()?;
-            let mut fetch = |asset: &mods::Asset| {
-                let mut shown = |bytes, total| {
-                    let _ = app.emit("mod-progress", ModProgress { id: id.clone(), bytes, total });
-                };
-                runtimes::fetch(&client, &asset.url, &asset.name, tempfile::tempfile()?, &mut shown)
-                    .map_err(runtimes::told_offline)
+            let entry = offered(&id)?;
+            let mut kept = match &digest {
+                Some(digest) => mods::held_for(entry, dir, digest)?.into_iter(),
+                None => Vec::new().into_iter(),
+            };
+            let mut download = downloads_of(&app, &id)?;
+            let mut fetch = |asset: &mods::Asset| match kept.next() {
+                Some(file) => Ok(file),
+                None => download(asset),
             };
             change(&state.base, dir, What::Install, &entry.name, &of_mod(&id), || install_downloaded(&state, entry, dir, &mut fetch))
         }))
@@ -2012,6 +2065,8 @@ fn main() {
             remove_runtime,
             mods_status,
             install_mod,
+            mod_changes,
+            forget_mod_changes,
             remove_mod,
             look_at_mod,
             import_mod,

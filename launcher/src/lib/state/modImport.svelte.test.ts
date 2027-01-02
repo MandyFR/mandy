@@ -13,6 +13,8 @@ const look: ModLook = {
   files: [{ to: 'Tool.dll', size: 10, change: 'new' }],
   left: [],
   replaces: null,
+  removed: [],
+  stays: [],
   listed: null,
   digest: 'abc',
 }

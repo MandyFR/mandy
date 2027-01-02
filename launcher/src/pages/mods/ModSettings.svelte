@@ -28,8 +28,9 @@
   /** A number that is no number is not sent. */
   const wrong = (entry: ModSetting, value: string): boolean => kindOf(entry) === 'number' && !isNumber(value.trim())
   const sendable = $derived(
-    sheets?.every((sheet) => sheet.entries.every((entry, at) => !wrong(entry, drafts[keyOf(sheet, at)] ?? entry.value))) ??
-      false,
+    sheets?.every((sheet) =>
+      sheet.entries.every((entry, at) => !wrong(entry, drafts[keyOf(sheet, at)] ?? entry.value)),
+    ) ?? false,
   )
 
   async function load(): Promise<void> {
@@ -68,12 +69,7 @@
         <div class="one" class:draft={value !== entry.value}>
           <span aria-hidden="true">{entry.key}</span>
           {#if kindOf(entry) === 'switch'}
-            <Switch
-              {label}
-              checked={isOn(value)}
-              disabled={blocked}
-              onchange={() => (drafts[key] = switched(value))}
-            />
+            <Switch {label} checked={isOn(value)} disabled={blocked} onchange={() => (drafts[key] = switched(value))} />
           {:else}
             <input
               type="text"

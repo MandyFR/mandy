@@ -4,6 +4,7 @@ import type {
   Config,
   ModProfileAction,
   ModProgress,
+  ModChanges,
   ModRelease,
   ModSetting,
   ModSheet,
@@ -21,6 +22,8 @@ export interface ModsDeps {
     Commands,
     | 'modsStatus'
     | 'installMod'
+    | 'modChanges'
+    | 'forgetModChanges'
     | 'removeMod'
     | 'importMod'
     | 'adoptMod'
@@ -52,6 +55,8 @@ export class ModsStore {
   #loading = $state(false)
   /** The mod being installed or removed; null when none is. */
   #working = $state<string | null>(null)
+  #preview = $state.raw<{ mod: ModStatus; changes: ModChanges } | null>(null)
+  #answer: ((yes: boolean) => void) | null = null
   #progress = $state<ModProgress | null>(null)
   /** The mod the player asked for while it is done, with what it runs on before it; null when none is. */
   #asked = $state<{ id: string; chain: ModStatus[] } | null>(null)
@@ -92,6 +97,11 @@ export class ModsStore {
     return this.#progress
   }
 
+  /** What an update or a repair would change, which waits for the player's answer. */
+  get preview(): { mod: ModStatus; changes: ModChanges } | null {
+    return this.#preview
+  }
+
   /** Why nothing can change in the mods folder now; null when it can. */
   get blocked(): 'no-exe' | 'running' | 'busy' | null {
     if (!this.#deps.config().paths.leonidaExe) return 'no-exe'
@@ -125,10 +135,40 @@ export class ModsStore {
   async install(id: string): Promise<boolean> {
     const mod = this.#report?.mods.find((m) => m.id === id)
     if (!mod || mod.pending) return false
-    return this.#change(id, (exe) => this.#deps.commands.installMod(exe, id), {
+    // Over one that is there, the player sees first which files change.
+    let digest: string | null = null
+    if (mod.state !== 'notInstalled') {
+      digest = await this.#agreed(mod)
+      if (digest === null) return false
+    }
+    return this.#change(id, (exe) => this.#deps.commands.installMod(exe, id, digest), {
       done: t('mods.notice.installed', { name: mod.name }),
       failed: t('mods.notice.install_failed', { name: mod.name }),
     })
+  }
+
+  /** The player's answer to `preview`. */
+  answer(yes: boolean): void {
+    this.#answer?.(yes)
+  }
+
+  /** Downloads `mod` and asks the player about what it changes: the digest to install it by; null for no, or when it could not be done. */
+  async #agreed(mod: ModStatus): Promise<string | null> {
+    if (this.#preview) return null
+    let changes: ModChanges | null = null
+    const failed = t('mods.notice.install_failed', { name: mod.name })
+    const looked = await this.#during(mod.id, failed, async (exe) => {
+      changes = await this.#deps.commands.modChanges(exe, mod.id)
+    })
+    if (!looked || !changes) return null
+    const shown: ModChanges = changes
+    this.#preview = { mod, changes: shown }
+    const yes = await new Promise<boolean>((resolve) => (this.#answer = resolve))
+    this.#preview = null
+    this.#answer = null
+    if (yes) return shown.digest
+    await this.#deps.commands.forgetModChanges().catch(() => undefined)
+    return null
   }
 
   /**
@@ -290,6 +330,21 @@ export class ModsStore {
     work: (leonidaExe: string) => Promise<ModsOutcome>,
     notices: { done?: string; body?: string; failed: string },
   ): Promise<boolean> {
+    return this.#during(id, notices.failed, async (exe) => {
+      const outcome = await work(exe)
+      this.#report = outcome.report
+      if (notices.done !== undefined) {
+        this.#deps.notify(
+          outcome.kept.length > 0
+            ? { tone: 'info', title: notices.done, body: t('mods.notice.kept', { files: outcome.kept.join(', ') }) }
+            : { tone: 'info', title: notices.done, ...(notices.body ? { body: notices.body } : {}) },
+        )
+      }
+    })
+  }
+
+  /** Does `work` for mod `id`, one at a time, its progress followed; an error is told under the title `failure`. */
+  async #during(id: string, failure: string, work: (leonidaExe: string) => Promise<void>): Promise<boolean> {
     if (this.blocked !== null) return false
     const leonidaExe = this.#deps.config().paths.leonidaExe
     this.#working = id
@@ -301,18 +356,10 @@ export class ModsStore {
       unlisten = await this.#deps.events.onModProgress((progress) => {
         if (this.#working === progress.id) this.#progress = progress
       })
-      const outcome = await work(leonidaExe)
-      this.#report = outcome.report
-      if (notices.done !== undefined) {
-        this.#deps.notify(
-          outcome.kept.length > 0
-            ? { tone: 'info', title: notices.done, body: t('mods.notice.kept', { files: outcome.kept.join(', ') }) }
-            : { tone: 'info', title: notices.done, ...(notices.body ? { body: notices.body } : {}) },
-        )
-      }
+      await work(leonidaExe)
     } catch (error) {
       failed = true
-      this.#deps.notify({ tone: 'error', title: notices.failed, body: refusal(error) })
+      this.#deps.notify({ tone: 'error', title: failure, body: refusal(error) })
     } finally {
       unlisten?.()
       this.#working = null

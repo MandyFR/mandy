@@ -38,6 +38,12 @@ afterEach(() => {
 })
 
 /** The app on the mock's sample mods, on the Mods page. */
+/** Says yes to what an update of `name` changes. */
+async function agree(name: string) {
+  const box = await screen.findByRole('dialog', { name })
+  await userEvent.setup().click(within(box).getByRole('button', { name: /^(Update|Repair)$/ }))
+}
+
 async function openMods(options: TestBackendOptions = {}) {
   const t = testBackend(options)
   render(App, {
@@ -101,6 +107,7 @@ describe('the Mods page', () => {
     expect(shelves()).toEqual(['Ready to update', 'Version history'])
     expect(shownMods()).toEqual(['sample-plugin'])
     await userEvent.setup().click(within(row('sample-plugin')).getByRole('button', { name: 'Update' }))
+    await agree('Sample plugin')
     expect(await screen.findByText('Your mods are at the version the launcher has.')).toBeInTheDocument()
     expect(nav.getByRole('button', { name: 'Updates' })).toBeInTheDocument()
   })
@@ -168,7 +175,7 @@ describe('the Mods page', () => {
     await go('Browse')
     expect(t.calls.installMod).toBeUndefined()
     await userEvent.setup().click(within(row('sample-road')).getByRole('button', { name: 'Install' }))
-    expect(t.calls.installMod).toEqual([[stores.settings.config.paths.leonidaExe, 'sample-road']])
+    expect(t.calls.installMod).toEqual([[stores.settings.config.paths.leonidaExe, 'sample-road', null]])
     // Its row went to another section with the button that was pressed: its card stays, and the keyboard is on it.
     const card = within(screen.getByTestId('mod-card'))
     expect(await card.findByRole('button', { name: 'Remove' })).toBeInTheDocument()
@@ -194,7 +201,7 @@ describe('the Mods page', () => {
     await user.click(card().getByRole('button', { name: 'Install' }))
     expect(t.calls.installMod).toBeUndefined()
     await user.click(card().getByRole('button', { name: 'Install anyway' }))
-    expect(t.calls.installMod).toEqual([[stores.settings.config.paths.leonidaExe, 'sample-camera']])
+    expect(t.calls.installMod).toEqual([[stores.settings.config.paths.leonidaExe, 'sample-camera', null]])
     expect(await card().findByRole('button', { name: 'Remove' })).toBeInTheDocument()
     // The question went with its buttons: the keyboard is still on the card.
     await waitFor(() => expect(screen.getByTestId('mod-card')).toHaveFocus())
@@ -240,6 +247,27 @@ describe('the Mods page', () => {
     const plugin = await choose('sample-plugin')
     expect(plugin.getByText(/needs SampleBase\.dll in the mods folder/)).toBeInTheDocument()
     expect(within(row('sample-plugin')).getByRole('button', { name: 'Update' })).toBeInTheDocument()
+  })
+
+  test('before an update: which files it adds, replaces, keeps and removes; Cancel changes nothing', async () => {
+    const t = await openMods()
+    const user = userEvent.setup()
+    const ask = async () => {
+      await user.click(within(row('sample-plugin')).getByRole('button', { name: 'Update' }))
+      return screen.findByRole('dialog', { name: 'Sample plugin' })
+    }
+    const box = await ask()
+    expect(box).toHaveAccessibleDescription('Version v0.9.0 becomes v1.0.0. Undo brings it back.')
+    for (const title of ['Added', 'Replaced', 'Removed', 'Kept as you have them']) {
+      expect(within(box).getByRole('list', { name: title })).toBeInTheDocument()
+    }
+    await user.keyboard('{Escape}')
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Sample plugin' })).toBeNull())
+    expect(t.calls.installMod).toBeUndefined()
+    expect(t.calls.forgetModChanges).toHaveLength(1)
+    await ask()
+    await agree('Sample plugin')
+    await waitFor(() => expect(t.calls.installMod!.at(-1)!.slice(1)).toEqual(['sample-plugin', 'sample-plugin']))
   })
 
   /** The samples with one that runs on the hook, and commands that keep what is there. */
@@ -319,9 +347,9 @@ describe('the Mods page', () => {
     const user = userEvent.setup()
     let finish = () => {}
     const real = stores.commands.installMod
-    stores.commands.installMod = async (exe, id) => {
+    stores.commands.installMod = async (exe, id, digest) => {
       if (id === 'sample-hook') await new Promise<void>((go) => (finish = go))
-      return real(exe, id)
+      return real(exe, id, digest)
     }
     await user.click(within(row('sample-road')).getByRole('button', { name: 'Install' }))
     await user.click(within(screen.getByTestId('mod-card')).getByRole('button', { name: 'Install with Sample hook' }))
@@ -665,6 +693,7 @@ describe('what can be done with the mods that are there', () => {
     const versions = () => within(screen.getByRole('region', { name: 'Version history' }))
     expect(versions().getByText('None yet.')).toBeInTheDocument()
     await user.click(within(row('sample-plugin')).getByRole('button', { name: 'Update' }))
+    await agree('Sample plugin')
     expect(await versions().findByText(/^\s*v0\.9\.0 · replaced now/)).toBeInTheDocument()
     await user.click(versions().getByRole('button', { name: 'Go back to it', description: /^Sample plugin/ }))
     expect(t.calls.modVersionBack!.at(-1)![1]).toBe('sample-plugin')

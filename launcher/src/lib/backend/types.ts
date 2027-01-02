@@ -569,8 +569,22 @@ export interface ModLook {
   left: string[]
   /** The version that is there and leaves. */
   replaces: { name: string; version: string } | null
+  /** Files of that version the new one no longer has: they go, or stay because they were changed. */
+  removed: string[]
+  stays: string[]
   listed: ListedMod | null
   /** Names what was looked at: the import does this and nothing else. */
+  digest: string
+}
+
+/** What an update or a repair does to the files of the mods folder (mods.rs `Changes`). */
+export interface ModChanges {
+  added: string[]
+  replaced: string[]
+  /** The player changed them: they stay. */
+  kept: string[]
+  removed: string[]
+  /** Names all of it: the install does this and nothing else. */
   digest: string
 }
 
@@ -639,7 +653,8 @@ export interface ModRecovery {
 }
 
 /** What a change of the mods folder did (mods/history.rs `What`). */
-export type ModChangeKind = 'install' | 'update' | 'remove' | 'on' | 'off' | 'import' | 'adopt' | 'back' | 'settings' | 'good'
+export type ModChangeKind =
+  'install' | 'update' | 'remove' | 'on' | 'off' | 'import' | 'adopt' | 'back' | 'settings' | 'good'
 
 /** What can be taken back (mods/history.rs). */
 export interface ModHistory {

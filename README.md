@@ -182,7 +182,10 @@ Six pages, in the order of the top bar:
   file comes from the mod's official release and is checked against the SHA-256 in Mandy's list before anything is
   written; a mod whose files have not been checked yet is listed as *not installable yet*, with the reason, and one that
   nobody of the project has tried says so before it is installed. *Remove* deletes only the files the
-  launcher wrote. Mods are other people's programs and run inside the game with your rights: install only those you
+  launcher wrote. An update shows which files it changes before it does, *Undo* takes the last changes back, and a mod's
+  version before its update can be brought back. A mod's own `.ini` settings are changed on the page. *Recovery* plays
+  without mods, or goes back to those of the last game that ended well. *Load order* says which file the game loads
+  first. Mods are other people's programs and run inside the game with your rights: install only those you
   trust. `leonida.exe` loads every `.dll` and `.asi` of its mods folder at start (`LEONIDA_NO_MODS=1` turns that
   off); Lua mods are described in [docs/lua-modding.md](docs/lua-modding.md).
 - **Log.** The output of the game and of the shader preparation as it comes, filtered by errors, game or

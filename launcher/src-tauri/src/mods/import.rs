@@ -196,6 +196,9 @@ pub struct Look {
     /// What is in there and is not put in the mods folder: programs, and the texts that come with the mod.
     pub left: Vec<String>,
     pub replaces: Option<Earlier>,
+    /// Files of that version the new one no longer has: gone with it, and those that stay because they were changed.
+    pub removed: Vec<String>,
+    pub stays: Vec<String>,
     /// The catalogue has a file of this mod that was checked.
     pub listed: Option<Listed>,
     /// Names what was looked at: [`import`] does this and nothing else.
@@ -1160,6 +1163,8 @@ fn see(paths: &[PathBuf], around: &Around) -> Result<Look> {
         folder: around.dir.to_owned(),
         files: plan.steps.into_iter().map(|step| Shown { to: step.to, size: step.size, change: step.change }).collect(),
         left: plan.left,
+        removed: plan.dropped.into_iter().map(|(_, file)| file.path).collect(),
+        stays: plan.stay,
         replaces: plan.previous.map(|installed| Earlier {
             id: plan.id,
             name: installed.imported.map(|origin| origin.name).unwrap_or_default(),

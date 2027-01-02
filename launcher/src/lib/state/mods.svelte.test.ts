@@ -92,6 +92,9 @@ function setup(
   const answer = () => Promise.resolve({ report: report([mod('ready')]), kept: [] as string[] })
   const [undoModChange, modVersionBack, clearModHistory] = [vi.fn(answer), vi.fn(answer), vi.fn(answer)]
   const [modSettings, saveModSettings] = [vi.fn(() => Promise.resolve([])), vi.fn(answer)]
+  const changes = { added: [], replaced: ['a.dll'], kept: [], removed: [], digest: 'seen' }
+  const modChanges = vi.fn(() => Promise.resolve(changes))
+  const forgetModChanges = vi.fn(() => Promise.resolve())
   const notify = vi.fn()
   const config = testConfig()
   if (over.leonidaExe !== undefined) config.paths.leonidaExe = over.leonidaExe
@@ -106,6 +109,8 @@ function setup(
       checkModRelease,
       switchMods,
       modProfile,
+      modChanges,
+      forgetModChanges,
       saveModOrder: vi.fn(answer),
       backToGoodMods: vi.fn(answer),
       modsFailureSeen: vi.fn(() => Promise.resolve()),
@@ -125,6 +130,8 @@ function setup(
     store,
     modsStatus,
     installMod,
+    modChanges,
+    forgetModChanges,
     removeMod,
     importMod,
     adoptMod,
@@ -186,6 +193,24 @@ describe('ModsStore', () => {
     expect(s.store.blocked).toBe('no-exe')
   })
 
+  test('over one that is there, nothing is installed before the player saw what changes and said yes', async () => {
+    const there = mod('ready', { state: 'update', installedVersion: 'v0' })
+    const s = setup({ modsStatus: () => Promise.resolve(report([there])) })
+    await s.store.refresh()
+    for (const yes of [false, true]) {
+      const done = s.store.install('ready')
+      await vi.waitFor(() => expect(s.store.preview?.changes.replaced).toEqual(['a.dll']))
+      expect(s.store.blocked).toBeNull()
+      expect(s.installMod).not.toHaveBeenCalled()
+      expect(await s.store.install('ready'), 'one question at a time').toBe(false)
+      s.store.answer(yes)
+      expect(await done).toBe(yes)
+      expect(s.store.preview).toBeNull()
+    }
+    expect(s.forgetModChanges).toHaveBeenCalledTimes(1)
+    expect(s.installMod).toHaveBeenCalledWith('C:/game/leonida.exe', 'ready', 'seen')
+  })
+
   test('install downloads only on request, follows its own progress and takes the new state', async () => {
     let finish: () => void = () => {}
     const s = setup({
@@ -206,7 +231,8 @@ describe('ModsStore', () => {
     expect(s.store.progress).toEqual({ id: 'ready', bytes: 1, total: 2 })
     finish()
     await done
-    expect(s.installMod).toHaveBeenCalledWith('C:/game/leonida.exe', 'ready')
+    expect(s.installMod).toHaveBeenCalledWith('C:/game/leonida.exe', 'ready', null)
+    expect(s.modChanges, 'nothing is there that it would change').not.toHaveBeenCalled()
     expect(s.store.report?.mods[0]?.state).toBe('installed')
     expect(s.store.working).toBeNull()
     expect(s.store.progress).toBeNull()

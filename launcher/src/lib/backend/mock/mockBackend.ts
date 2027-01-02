@@ -353,6 +353,14 @@ export function createMockBackend(name: ScenarioName, options: MockOptions = {})
       noted(updates ? 'update' : 'install', found.name, next, versions)
       return Promise.resolve({ report: mods, kept: [] })
     },
+    modChanges: (_exe, id) => {
+      const found = mods.mods.find((m) => m.id === id)
+      if (!found) return Promise.reject(new Error(`unknown mod ${id}`))
+      const own = found.parts.length > 0 ? found.parts : found.files
+      const changes = { added: ['new/sky.dds'], replaced: own, kept: [`${id}.ini`], removed: ['old/sky.dds'] }
+      return Promise.resolve({ ...changes, digest: id })
+    },
+    forgetModChanges: () => Promise.resolve(),
     lookAtMod: (_exe, paths) => {
       const answer = lookAt(paths[0]!, mods.folder)
       if (answer.kind === 'ready') looked = answer.look
@@ -450,7 +458,9 @@ export function createMockBackend(name: ScenarioName, options: MockOptions = {})
       const mod = mods.mods.find((m) => m.id === id)
       if (!old || !mod) return Promise.reject(new Error('That version is no longer kept'))
       const swap = (m: ModStatus): ModStatus =>
-        m.id === id ? { ...m, installedVersion: old.version, state: old.version === m.version ? 'installed' : 'update' } : m
+        m.id === id
+          ? { ...m, installedVersion: old.version, state: old.version === m.version ? 'installed' : 'update' }
+          : m
       const versions = mods.history.versions.map((one) =>
         one.id === id ? { ...one, version: mod.installedVersion ?? '' } : one,
       )

@@ -13,6 +13,7 @@ import type {
   GameDisplay,
   ModAnswer,
   ModProfileAction,
+  ModChanges,
   ModRelease,
   ModSetting,
   ModSheet,
@@ -101,6 +102,8 @@ export const COMMAND_NAMES: readonly string[] = [
   'remove_runtime',
   'mods_status',
   'install_mod',
+  'mod_changes',
+  'forget_mod_changes',
   'remove_mod',
   'look_at_mod',
   'import_mod',
@@ -198,7 +201,11 @@ export interface Commands {
   /** The catalogue's mods and their state in the mods folder of this leonida.exe. */
   modsStatus(leonidaExe: string): Promise<ModsReport>
   /** Installs, updates or repairs a mod: its files are downloaded now and checked against the catalogue. */
-  installMod(leonidaExe: string, id: string): Promise<ModsOutcome>
+  installMod(leonidaExe: string, id: string, digest: string | null): Promise<ModsOutcome>
+  /** Downloads and checks mod `id`, and says what installing it changes; `installMod` with its digest then does that. */
+  modChanges(leonidaExe: string, id: string): Promise<ModChanges>
+  /** The player said no to it: what was downloaded is let go of. */
+  forgetModChanges(): Promise<void>
   /** Removes the files the launcher wrote for a mod. */
   removeMod(leonidaExe: string, id: string): Promise<ModsOutcome>
   /** What a mod the player brings is (a file, a folder or a zip), or why it cannot be imported; nothing is written. */
@@ -346,7 +353,9 @@ export function createCommands(invoke: InvokeFn): Commands {
     importRuntime: (leonidaExe, id, files) => call('import_runtime', { leonidaExe, id, files }),
     removeRuntime: (leonidaExe, id) => call('remove_runtime', { leonidaExe, id }),
     modsStatus: (leonidaExe) => call('mods_status', { leonidaExe }),
-    installMod: (leonidaExe, id) => call('install_mod', { leonidaExe, id }),
+    installMod: (leonidaExe, id, digest) => call('install_mod', { leonidaExe, id, digest }),
+    modChanges: (leonidaExe, id) => call('mod_changes', { leonidaExe, id }),
+    forgetModChanges: () => call('forget_mod_changes'),
     removeMod: (leonidaExe, id) => call('remove_mod', { leonidaExe, id }),
     lookAtMod: (leonidaExe, paths) => call('look_at_mod', { leonidaExe, paths }),
     importMod: (leonidaExe, digest) => call('import_mod', { leonidaExe, digest }),
