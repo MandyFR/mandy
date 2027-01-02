@@ -2,11 +2,12 @@
 //!
 //! What is drawn of the world has records of its own that the card reads, of 24 kinds and one of a kind at the most: the materials of its model say which. Each
 //! kind has a pool, made once at the start, with as many places as the game's data say. Since other pools are larger here (`crowd_room.rs`, `object_room.rs`)
-//! more people, vehicles and things can be there in full than these were made for, and nobody has looked at them.
+//! more people, vehicles and things can be there in full than the game has. Whether its 24 have room for that nobody has looked at.
 //!
-//! With none left the engine does not stop itself. Whoever asks gets nothing, its record is not written, and it asks again as it changes the next time. (It
-//! gets a number for its place all the same, worked out from nothing. Where that is a number the engine takes for a place, it gives that place back later, at
-//! +0x5244e0d, and it is not its own.) That any of the 24 was ever full is not known: that is what the log is to say.
+//! With none left the engine does not stop itself. Whoever asks gets nothing, its record is not written, and it asks again as it changes the next time. For 23
+//! of the 24 kinds it gets a number for its place all the same, worked out from nothing (the one of pool 10 gets none), and gives that back later. In a copy of
+//! the engine's code three things came of it, by where the pool lies in memory: nothing; another's place goes back, and two have it; or the engine falls, at
+//! +0x5244e0d. Which it would be in a game is not known, nor that any of the 24 was ever full: that is what the log is to say.
 //!
 //! How many places are taken stands in the pool itself. (A place given back is among them for two frames more, until the engine has it again.) It is read at
 //! the one call of the function that gives the places, right after one was given, so that a peak between two looks is seen as well; and how often there was
@@ -37,7 +38,7 @@ const GIVES: (usize, Code) = (0x04F3_F960, Code::new(357, 0x77d4_3c5d_f076_372b)
 const TAKES_BACK: (usize, Code) = (0x0524_4DF0, Code::new(144, 0xc023_b16a_fceb_d9f3));
 const MAKES: (usize, Code) = (0x00CC_1046, Code::new(68, 0x6a72_df7a_ea8a_b98a));
 /// The call of the first once the game runs. (Its other 24 are at the start, where each pool gives its first place.)
-const ASKS: (usize, [u8; 5]) = (0x04F3_F828, [0xE8, 0x33, 0x01, 0x00, 0x00]);
+pub(crate) const ASKS: (usize, [u8; 5]) = (0x04F3_F828, [0xE8, 0x33, 0x01, 0x00, 0x00]);
 
 /// A pool over three quarters full is named.
 const NAMED: (u64, u64) = (3, 4);
@@ -571,6 +572,7 @@ mod tests {
     #[test]
     #[ignore = "needs the game's program (LEONIDA_NATIVE_TEST_PROGRAM)"]
     fn the_engines_own_code_counts_as_it_is_read_here_and_one_without_a_place_is_counted() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
         const KIND: usize = 9;
         const WRITES: usize = 0x04F3_F7B0;
         const GIVES_BACK: usize = 0x000B_44B0;
@@ -614,8 +616,16 @@ mod tests {
         assert_eq!((unsafe { place(base) }, COUNTED.load(Relaxed)), (Ok(true), true));
         assert!(call()[0] == 0xE8 && call() != ASKS.1);
 
-        // A pool of three places, made as the engine makes it. (Kept for good: the engine has its address.)
-        let memory: *mut [u32; 8] = Box::leak(Box::new([1, 2, NO_PLACE].map(|next| [next, 0, 0, 0, 0, 0, 0, 0]))).as_mut_ptr();
+        // A pool of three places, made as the engine makes it. (Kept for good: the engine has its address.) Who asks with none left is told a number worked out
+        // from where the pool lies. It lies so that this is none the engine takes for a place.
+        const FROM_NOTHING: u32 = 0x9000_0001;
+        let first = 0x20_0000_0000 - 32 * FROM_NOTHING as usize;
+        // SAFETY: memory of our own, at an address nobody has.
+        let whole = unsafe { VirtualAlloc((first & !0xFFFF) as *const _, 0x2_0000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) } as usize;
+        assert_eq!(whole, first & !0xFFFF, "somebody lies there");
+        let memory = first as *mut [u32; 8];
+        // SAFETY: the memory above.
+        unsafe { memory.cast::<[[u32; 8]; 3]>().write([1, 2, NO_PLACE].map(|next| [next, 0, 0, 0, 0, 0, 0, 0])) };
         let map = Box::leak(Box::new([0u8; 4])).as_mut_ptr();
         let pool: *mut Theirs =
             Box::leak(Box::new(Theirs { map, memory: memory as usize, first: memory as usize, head: 0, bytes: 32, places: 3, name: 0 }));
@@ -623,6 +633,8 @@ mod tests {
         unsafe {
             ((base + POOLS + 8 * KIND) as *mut usize).write(pool as usize);
             ((base + 0x0679_4358) as *mut usize).write(copies as *const () as usize);
+            // (The lock that 23 of the 24 kinds ask under, taken and given back: there is one thread here.)
+            [0x4B40, 0x04D9_DAB0].map(|at| ((base + at) as *mut u8).write(0xC3));
         }
         let seen = all();
         let now = |second: u32| {
@@ -641,20 +653,25 @@ mod tests {
         // Nothing to do before; what its record is made of is in it; 32 bytes.
         let functions = [0, 0, 0, base + 0x0595_5790, 0, base + 0x0037_44E0, bytes as *const () as usize, 0];
         let mut things: [Thing; 4] =
-            std::array::from_fn(|i| Thing { functions: &raw const functions, owner: 0, kind: KIND as u32, place: -1, flags: 3, record: [0x0101_0101_0101_0101 * (i as u64 + 1); 8] });
+            std::array::from_fn(|i| Thing { functions: &raw const functions, owner: 0, kind: KIND as u32, place: -1, flags: 2, record: [0x0101_0101_0101_0101 * (i as u64 + 1); 8] });
         let none = || SEEN[KIND].none.load(Relaxed);
         let before = none();
         for i in 0..3 {
             writes(&raw mut things[i]);
-            assert_eq!((things[i].place, things[i].flags, now(i as u32)), (i as i32, 1, i as u32 + 1));
+            assert_eq!((things[i].place, things[i].flags, now(i as u32)), (i as i32, 0, i as u32 + 1));
             // SAFETY: one of the three records.
             assert_eq!(unsafe { memory.add(i).read_volatile() }, [0x0101_0101 * (i as u32 + 1); 8]);
         }
-        // The fourth gets none, twice, and wants its record written still.
+        // The fourth gets none, twice, and wants its record written still. Its number is no place.
         for times in 1..=2 {
             writes(&raw mut things[3]);
-            assert_eq!((things[3].place, things[3].flags, now(9), none() - before), (-1, 3, 3, times));
+            assert_eq!((things[3].place, things[3].flags, now(9), none() - before), (FROM_NOTHING as i32, 2, 3, times));
         }
+        // One that asks without the lock, as the kind of pool 10 does, gets none either, and is told so.
+        (things[3].place, things[3].flags) = (-1, 3);
+        writes(&raw mut things[3]);
+        assert_eq!((things[3].place, things[3].flags, now(9), none() - before), (-1, 3, 3, 3));
+        things[3].flags = 2;
         // One is given back, for the engine two frames later.
         gives_back(KIND as u32, 1);
         frame_ends();
@@ -662,7 +679,7 @@ mod tests {
         frame_ends();
         assert_eq!(now(11), 2);
         writes(&raw mut things[3]);
-        assert_eq!((things[3].place, things[3].flags, now(12), none() - before), (1, 1, 3, 2));
+        assert_eq!((things[3].place, things[3].flags, now(12), none() - before), (1, 0, 3, 3));
         assert_eq!(seen[KIND].most.load(Relaxed), 3 << 32 | 2);
 
         // Three are taken and given back, and nobody looked: our call has seen it.
@@ -674,7 +691,7 @@ mod tests {
         SEEN[KIND].most.store(0, Relaxed);
         NOW.store(77, Relaxed);
         for thing in &mut things[..3] {
-            (thing.place, thing.flags) = (-1, 3);
+            (thing.place, thing.flags) = (-1, 2);
             writes(thing);
         }
         for thing in &things[..3] {
