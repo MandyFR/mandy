@@ -195,8 +195,7 @@ fn lanes_are_wanted() -> bool {
 
 /// The 32 forms of the pass that gathers the light of lamps. Some older drivers of NVIDIA's refuse all of them on RTX 30 and 40 cards, at every start
 /// (0x8007000E after a fifth of a second; Windows' word for it is memory, of which there is enough). The same drivers take them from an earlier port's classic
-/// way, whose converter does not run that clean-up. So every pack has them in a plain form too, for every card's programs are cleaned up, whole or in part
-/// (`emit::set_lean`, `emit::set_lean_parts`). No Radeon and no Arc was seen to refuse one.
+/// way, whose converter does not run that clean-up. So a pack has them in a plain form too, without it ([`refused_on`]). No Radeon and no Arc was seen to refuse one.
 const REFUSED: [u64; 32] = [
     0x0679_6b9a_23b4_a7b1, 0x0d6e_8ac9_3cce_a91b, 0x13f1_8b27_1bfd_aca6, 0x1ac5_f634_86c4_698b,
     0x20ab_5ea4_4cad_8dca, 0x2d1a_812e_23c2_b70f, 0x2dc1_a067_9103_6e46, 0x4a88_a973_2b2f_30c4,
@@ -207,6 +206,12 @@ const REFUSED: [u64; 32] = [
     0xb461_7349_31c9_23ed, 0xb90a_d53e_a8b0_86b0, 0xc5c4_a7e3_1b5a_a399, 0xd193_4235_b4c1_a802,
     0xdafa_edf3_b3cf_3c09, 0xe510_f34f_4e2a_badb, 0xe71c_92f2_a86c_8760, 0xfb25_1bdc_3c45_0bd3,
 ];
+
+/// The programs that `card`'s pack has in a plain form too: [`REFUSED`] wherever programs are cleaned up, whole or in part (`emit::set_lean`, `emit::set_lean_parts`).
+/// Elsewhere the usual form is that one, byte for byte.
+fn refused_on(card: Card) -> &'static [u64] {
+    if card.nvidia || card.amd || emit::parts_asked_for() { &REFUSED } else { &[] }
+}
 
 /// One that could not be made. `stage` is not known of what is no program at all.
 #[derive(Clone, Debug)]
@@ -289,8 +294,8 @@ pub fn set_card(card: Card) {
     emit::set_host_max_wave(card.lanes);
     // (Compared with a ready pack's on this kind of card alone.)
     emit::set_lean(card.nvidia);
-    // (Every other card has the parts of it that hold for a wave of any width and leave alone what `set_radeon` and `set_intel` ask for.)
-    emit::set_lean_parts(if card.nvidia { 0 } else { emit::lean_part::USUAL });
+    // (AMD's have the parts of it that hold for a wave of any width and leave alone what `set_radeon` asks for; every other card where they are asked for.)
+    emit::set_lean_parts(if card.nvidia { 0 } else if card.amd { emit::lean_part::USUAL } else { emit::lean_part::ASKED });
     emit::set_less_scratch(card.amd);
     // (Without them such a card refuses a program that has one, whatever else that does.)
     emit::set_host_ray_queries(card.rays);
@@ -1305,7 +1310,7 @@ pub fn make<C: AsRef<[u8]> + Sync>(
         }
     }
     let before = before.as_ref().map(|before| (before, &anew_here));
-    make_of(containers, card, before, &REFUSED, work, out, threads, check, tell, &|hash, container| program(hash, container, behind.contains(&hash)))
+    make_of(containers, card, before, refused_on(card), work, out, threads, check, tell, &|hash, container| program(hash, container, behind.contains(&hash)))
 }
 
 /// [`make`] of programs that did not come with the game's own: what a pixel program of these stands behind cannot be told from them alone (a mod
@@ -1320,7 +1325,7 @@ pub fn make_others<C: AsRef<[u8]> + Sync>(
     tell: Tell<'_>,
 ) -> Result<Went, String> {
     let pixel = |container: &[u8]| guarded(container, || native(container)).is_ok_and(|native| native.stage == HwStage::Ps);
-    make_of(containers, card, None, &REFUSED, work, out, threads, check, tell, &|hash, container| {
+    make_of(containers, card, None, refused_on(card), work, out, threads, check, tell, &|hash, container| {
         program(hash, container, card.nvidia && pixel(container))
     })
 }
@@ -1535,6 +1540,15 @@ mod tests {
         let one = ONE.lock().unwrap_or_else(|e| e.into_inner());
         set_card(CARD);
         one
+    }
+
+    /// A second form is for cards whose programs are cleaned up: NVIDIA's and AMD's. Where nobody asked for that on another, its usual form is the plain one.
+    #[test]
+    fn what_a_driver_refuses_has_a_plain_form_where_programs_are_cleaned_up() {
+        let other = Card { nvidia: false, ..CARD };
+        let cards = [CARD, Card { rays: false, ..CARD }, AMDS, Card { rdna2: true, ..AMDS }, Card { intel: true, ..other }, other];
+        let asked = emit::parts_asked_for();
+        assert_eq!(cards.map(|card| refused_on(card).len()), [32, 32, 32, 32, if asked { 32 } else { 0 }, if asked { 32 } else { 0 }]);
     }
 
     #[test]

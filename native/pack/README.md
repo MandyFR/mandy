@@ -332,8 +332,9 @@ gives a reason in the place of its name for it, the reason is the word of whoeve
 
 ## The clean-up on the other cards
 
-NVIDIA's programs get a clean-up of their own behind the usual one (`emit::set_lean`, `opt/lean.rs`). Every other card's get parts of it (`emit::set_lean_parts`,
-`opt/lean/parts.rs`), each with a switch: `LEONIDA_NATIVE_SHADER_LEAN_` and the word below, `0` off, `1` on. AMD's had them first; no part asks for an AMD card.
+NVIDIA's programs get a clean-up of their own behind the usual one (`emit::set_lean`, `opt/lean.rs`). AMD's get parts of it (`emit::set_lean_parts`,
+`opt/lean/parts.rs`), each with a switch: `LEONIDA_NATIVE_SHADER_LEAN_` and the word below, `0` off, `1` on. No part asks for an AMD card;
+Intel's cards and those of no known maker have each where it is asked for, and none by themselves.
 
 | Part | What it does | Instructions, `amd-64-later` |
 | --- | --- | --- |
@@ -408,7 +409,8 @@ no memory, after a fifth of a second. In 69 starts with such a card and driver w
 far as can be told. RTX 50 cards with the same drivers take them, and so do newer drivers. The same drivers take the programs from an earlier port's classic way, whose converter does not
 run the clean-up that the pack's programs get (`emit::set_lean`). Which of its steps it is was not found out: no such card was at hand.
 
-Every other card's pack has the 32 twice as well, since its programs get parts of that clean-up. No Radeon and no Arc was seen to refuse one.
+The packs of AMD's cards have the 32 twice as well, since their programs get parts of that clean-up, and so have the others' where it is asked for. Without it the usual form is the
+plain one (on `intel-32` all 32 were compared, byte for byte). No Radeon and no Arc was seen to refuse one.
 
 So the pack has these programs twice: as they are, and as form 3 without that clean-up (`emit::without_lean`), with the same bindings. The renderer takes the second when the driver
 refuses the first (PC_RENDER.md, "When the driver's compiler crashes").

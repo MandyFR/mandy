@@ -72,11 +72,6 @@ const SPARED: &[(&str, &str, &str)] = &[
     ("intel-", "LEONIDA_NATIVE_SHADER_RAY_SOUND", "-rays"),
     ("intel-", "LEONIDA_NATIVE_SHADER_TYPED_COUNTS", "-counts"),
     ("intel-", "LEONIDA_NATIVE_SHADER_JOINED_ADDITIONS", "-adds"),
-    ("intel-", "LEONIDA_NATIVE_SHADER_LEAN_BOUNDS", "-bounds"),
-    ("intel-", "LEONIDA_NATIVE_SHADER_LEAN_VALUES", "-values"),
-    ("intel-", "LEONIDA_NATIVE_SHADER_LEAN_GUARDS", "-guards"),
-    ("intel-", "LEONIDA_NATIVE_SHADER_LEAN_READS", "-reads"),
-    ("intel-", "LEONIDA_NATIVE_SHADER_LEAN_WAVES", "-votes"),
     ("amd-64-rdna3", "LEONIDA_NATIVE_SHADER_HELPER_AT_ENTRY", "-helper"),
     ("amd-64-rdna2", "LEONIDA_NATIVE_SHADER_LIGHT_APART", "-light"),
     ("amd-", "LEONIDA_NATIVE_SHADER_DWORD_COMPARES", "-dwords"),
@@ -101,16 +96,22 @@ const SPARED: &[(&str, &str, &str)] = &[
     ("nvidia-", "LEONIDA_NATIVE_LAYER_GRADIENTS", "-gradients"),
     ("nvidia-", "LEONIDA_NATIVE_SHADER_ENDLESS_LIGHT", "-endless"),
     ("nvidia-", "LEONIDA_NATIVE_SHADER_FOG_BURSTS", "-bursts"),
+    ("", "LEONIDA_NATIVE_SHADER_CABLES", "-cables"),
+];
+/// What no card has by itself, and the cards that the word begins so where it is asked for (`1`): their pack is another one then ([`asked`]). By the switch of the
+/// converter and its name here. The first are the parts of the clean-up AMD's cards have; the last ten are what a program can do once and not twice. What either is
+/// worth in a frame there is to be shown before it is anybody's.
+const ASKED: &[(&str, &str, &str)] = &[
+    ("intel-", "LEONIDA_NATIVE_SHADER_LEAN_BOUNDS", "-bounds"),
+    ("intel-", "LEONIDA_NATIVE_SHADER_LEAN_VALUES", "-values"),
+    ("intel-", "LEONIDA_NATIVE_SHADER_LEAN_GUARDS", "-guards"),
+    ("intel-", "LEONIDA_NATIVE_SHADER_LEAN_READS", "-reads"),
+    ("intel-", "LEONIDA_NATIVE_SHADER_LEAN_WAVES", "-votes"),
     ("other-", "LEONIDA_NATIVE_SHADER_LEAN_BOUNDS", "-bounds"),
     ("other-", "LEONIDA_NATIVE_SHADER_LEAN_VALUES", "-values"),
     ("other-", "LEONIDA_NATIVE_SHADER_LEAN_GUARDS", "-guards"),
     ("other-", "LEONIDA_NATIVE_SHADER_LEAN_READS", "-reads"),
     ("other-", "LEONIDA_NATIVE_SHADER_LEAN_WAVES", "-votes"),
-    ("", "LEONIDA_NATIVE_SHADER_CABLES", "-cables"),
-];
-/// What no card has by itself, and the cards that the word begins so where it is asked for (`1`): their pack is another one then ([`asked`]). By the switch of the
-/// converter and its name here. All ten are what a program can do once and not twice: what that is worth in a frame is to be shown before it is anybody's.
-const ASKED: &[(&str, &str, &str)] = &[
     ("nvidia-", "LEONIDA_NATIVE_SHADER_CHANGES_ONCE", "-changes"),
     ("nvidia-", "LEONIDA_NATIVE_SHADER_ONCE_FOR_ROUNDS", "-rounds"),
     ("", "LEONIDA_NATIVE_SHADER_ONCE_AHEAD", "-ahead"),
@@ -1417,8 +1418,7 @@ mod tests {
     fn a_switch_has_the_pack_made_again_for_its_own_cards() {
         let all = |value: &'static str| move |_: &str| Some(value.to_owned());
         let nvidia = "-rows-ends-hits-gradients-endless-bursts-cables";
-        let other = "-bounds-values-guards-reads-votes-cables";
-        for (kind, off) in [("nvidia-32", nvidia), ("nvidia-32-without-rays", nvidia), ("other-32", other)] {
+        for (kind, off) in [("nvidia-32", nvidia), ("nvidia-32-without-rays", nvidia), ("other-32", "-cables")] {
             assert_eq!((without(kind, all("0")).as_str(), again(6, kind), again(3, kind)), (off, ".1", ""), "{kind}");
         }
         assert_eq!(without("intel-32-without-barycentrics", all("0")), without("intel-32", all("0")), "a card without them is one of Intel's all the same");
@@ -1442,9 +1442,12 @@ mod tests {
             let kind = format!("{cards}-32");
             assert_eq!([" 1 ", "on"].map(|value| asked(&kind, |asks| (asks == *name).then(|| value.to_owned()))), [*short; 2], "{name}");
             assert!([asked(&kind, |_| None), asked(&kind, all("0")), asked(&kind, all(" off "))].iter().all(String::is_empty), "{name}");
-            assert!(SPARED.iter().all(|s| s.1 != *name && s.2 != *short), "{name}: on by itself or off, and a word of its own");
+            let both = |s: &&(&str, &str, &str)| kind.starts_with(s.0) && (s.1 == *name || s.2 == *short);
+            assert_eq!(SPARED.iter().find(both), None, "{name}: on by itself or off, and a word of its own");
             assert!(include_str!("../../../pack/crates/leonida-native-shader/src/lib.rs").contains(&format!("\"{name}\"")), "{name} is no switch of the converter's");
         }
+        let arcs = "-bounds-values-guards-reads-votes-ahead-behind-fields-outputs-pairs-tables-killed-fractions";
+        assert_eq!(["intel-32", "intel-32-without-barycentrics", "other-32"].map(|kind| asked(kind, all("1"))), [arcs; 3]);
         assert_eq!(asked("amd-64-later", all("1")), "-ahead-behind-fields-outputs-pairs-tables-killed-fractions", "two are for NVIDIA's cards alone");
     }
 
