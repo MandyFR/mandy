@@ -13,6 +13,11 @@ use std::time::Instant;
 use leonida_native_shader::emit::validator::Validator;
 use leonida_native_pack::{Card, Far, Made, has_raw, hash, make, make_packed, make_raw, make_woven, of_game, of_game_raw, of_game_woven};
 
+/// Every thread takes memory from a store of its own. Translating a program is asking for memory and giving it back more than anything else, and with the system's all threads wait for one
+/// lock. (Under Wine on a Mac they once waited for good, for the one that had it went round and round inside.)
+#[global_allocator]
+static MEMORY: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 /// The containers of an earlier port's file: `LNPSHD01`, then each behind its length.
 fn collected(data: &[u8]) -> Result<Vec<&[u8]>, String> {
     let mut rest = data.strip_prefix(b"LNPSHD01").ok_or("no file of collected programs")?;

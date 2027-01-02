@@ -279,10 +279,7 @@ mod tests {
                 prims: vec![],
                 mesh_stride: 0,
             };
-            let was = TEST_HOST_MAC.replace(Some(mac));
-            let lowered = lower(&parts);
-            TEST_HOST_MAC.set(was);
-            let dxil = lowered.expect("lower").dxil;
+            let dxil = crate::switched::with(&TEST_HOST_MAC, Some(mac), || lower(&parts)).expect("lower").dxil;
             let c = crate::dxbc::Container::parse(&dxil).unwrap();
             let named = super::super::signature(c.part(crate::dxbc::FourCC::ISG1).unwrap().data).unwrap();
             named.into_iter().map(|e| (e.name, e.row, e.cols)).collect::<Vec<_>>()
