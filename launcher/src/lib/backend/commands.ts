@@ -95,6 +95,7 @@ export const COMMAND_NAMES: readonly string[] = [
   'save_report',
   'my_reports',
   'my_reports_seen',
+  'reports_blocked',
   'write_back',
   'check_game_files',
   'cancel_game_files_check',

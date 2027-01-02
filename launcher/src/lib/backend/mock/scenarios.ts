@@ -76,6 +76,7 @@ export const SCENARIO_NAMES = [
   'report-many',
   'report-offline',
   'my-reports',
+  'reports-blocked',
   'native-offered',
   'native-left-out',
   'native-gone',

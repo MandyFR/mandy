@@ -101,7 +101,8 @@ import Switch from '../lib/ui/Switch.svelte'
         {t(!report.crash ? 'report.title.manual' : sendsReports ? 'report.title.crash' : 'report.save')}
       {/if}
     </h2>
-    {#if both}
+    <!-- While one is gone on with, its number stands above: neither of the two is open. -->
+    {#if both && (mine || sent || !goesOn)}
       <div class="views">
         <Segmented
           label={t('report.views')}
@@ -298,6 +299,9 @@ import Switch from '../lib/ui/Switch.svelte'
     font-size: var(--fs-control);
     color: var(--mute);
   }
+  .views + .lead {
+    margin-top: 12px;
+  }
   .line {
     display: flex;
     flex-wrap: wrap;
@@ -441,7 +445,8 @@ import Switch from '../lib/ui/Switch.svelte'
   .offers {
     display: grid;
     gap: 8px;
-    margin-top: 14px;
+    margin: 14px 0 0;
+    padding: 0;
     list-style: none;
   }
   .offer {

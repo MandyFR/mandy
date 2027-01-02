@@ -445,7 +445,7 @@ describe('commands', () => {
   test('the table covers every command exactly once', () => {
     expect(rows.map((r) => r.command).sort()).toEqual([...COMMAND_NAMES].sort())
     expect(new Set(rows.map((r) => r.method)).size).toBe(rows.length)
-    expect(COMMAND_NAMES).toHaveLength(96)
+    expect(COMMAND_NAMES).toHaveLength(97)
   })
 
   test.each(rows)('$method sends $command with the exact arguments', async (row) => {
