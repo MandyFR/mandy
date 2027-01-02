@@ -7,7 +7,7 @@ import type { BugReport, MyReport, SentReport } from '../lib/backend/types'
 import { i18n } from '../lib/i18n/index.svelte'
 import { processStatus, testBackend } from '../lib/state/fixtures/testBackend'
 import type { MotionEnv } from '../lib/state/motion.svelte'
-import { pieces, reportText, written } from '../lib/state/report'
+import { canWriteBack, pieces, reportText, toGoOnWith, written } from '../lib/state/report'
 import type { Stores } from '../lib/state/stores'
 import App from './App.svelte'
 
@@ -311,6 +311,7 @@ describe('the reports already sent', () => {
     news: false,
     key: 'k',
     back: '',
+    bug: 'manual',
     ...more,
   })
   const items = () => within(screen.getByRole('list', { name: 'My reports' })).getAllByRole('listitem')
@@ -343,6 +344,7 @@ describe('the reports already sent', () => {
     expect(screen.queryByTestId('report-news')).not.toBeInTheDocument()
     // Then a new one comes first, with the others beside it.
     await user.click(entry())
+    await user.click(button('No, it is another problem'))
     expect(screen.getByRole('textbox', { name: /What were you doing\?/ })).toBeInTheDocument()
     await user.click(screen.getByRole('radio', { name: 'My reports' }))
     expect(items()).toHaveLength(2)
@@ -350,38 +352,116 @@ describe('the reports already sent', () => {
     expect(calls('sendReport')).toEqual([])
   })
 
-  test('the player writes back to an answer, once, and not to one that says it is fixed', async () => {
+  test('the player replies in a report, with the log of the last game, and not where it is fixed in a later version', async () => {
     const mine = [
       report(18, { state: 'fixed', version: '2.2.3', answer: 'Fixed in 2.2.3.' }),
       report(17, { state: 'answered', answer: 'Does it do it without mods?' }),
-      report(16),
+      report(16, { state: 'dev' }),
       report(15, { state: 'answered', answer: 'Of a launcher before', key: '' }),
     ]
-    const went: string[] = ['many', 'sent']
+    const went: string[] = ['many', 'sent', 'sent']
     await start(undefined, {
       myReports: () => Promise.resolve(mine),
       writeBack: () => Promise.resolve({ kind: went.shift() as 'sent' }),
     })
     await user.click(entry())
     await user.click(await screen.findByRole('radio', { name: 'My reports' }))
-    expect(within(dialog()!).getAllByRole('button', { name: 'Reply' })).toHaveLength(1)
+    expect(within(dialog()!).getAllByRole('button', { name: 'Reply' })).toHaveLength(2)
     await user.click(within(items()[1]!).getByRole('button', { name: 'Reply' }))
-    const words = screen.getByRole('textbox', { name: 'Your reply to the team' })
+    expect(screen.getByRole('dialog', { name: 'Report no. 17, continued' })).toBeInTheDocument()
+    expect(dialog()!).toHaveTextContent('Does it do it without mods?')
+    expect(dialog()!).toHaveTextContent('Put it on imgbb.com and paste the link here.')
+    const words = screen.getByRole('textbox', { name: /What happened since\?/ })
     expect(words).toHaveFocus()
-    expect(button('Send')).toBeDisabled()
     await user.type(words, 'Yes, the same')
     await user.click(button('Send'))
     await waitFor(() => expect(status()).toHaveTextContent('several'))
     expect(words).toHaveValue('Yes, the same')
-    await user.click(button('Send'))
-    await waitFor(() => expect(items()[1]).toHaveTextContent('You Yes, the same'))
+    await user.click(button('Try again'))
+    await waitFor(() => expect(status()).toHaveTextContent('Added to report no. 17'))
+    await user.click(screen.getByRole('radio', { name: 'My reports' }))
+    expect(items()[1]).toHaveTextContent('You Yes, the same')
     expect(items()[1]).toHaveTextContent('Looking into it')
-    expect(screen.queryByRole('textbox')).not.toBeInTheDocument()
-    expect(within(dialog()!).queryByRole('button', { name: 'Reply' })).not.toBeInTheDocument()
+    // Again, in words alone.
+    await user.click(within(items()[2]!).getByRole('button', { name: 'Reply' }))
+    await user.click(screen.getByRole('switch', { name: 'Send the log of the last game along' }))
+    expect(button('Send')).toBeDisabled()
+    await user.type(screen.getByRole('textbox'), 'And at night')
+    await user.click(button('Send'))
+    await waitFor(() => expect(status()).toHaveTextContent('Added to report no. 16'))
     expect(calls('writeBack')).toEqual([
-      [17, 'Does it do it without mods?', 'Yes, the same'],
-      [17, 'Does it do it without mods?', 'Yes, the same'],
+      [17, 'Does it do it without mods?', 'Yes, the same', true],
+      [17, 'Does it do it without mods?', 'Yes, the same', true],
+      [16, '', 'And at night', false],
     ])
+    expect(calls('sendReport')).toEqual([])
+  })
+
+  test('a crash like one already reported is offered to go into that report, and is not offered again', async () => {
+    const mine = [report(21), report(20, { bug: made.bug, crash: true, about: '' }), report(3, { key: '' })]
+    await start(undefined, {
+      myReports: () => Promise.resolve(mine),
+      writeBack: () => Promise.resolve({ kind: 'sent' }),
+    })
+    crash()
+    await user.click(offer()!)
+    await waitFor(() =>
+      expect(within(dialog()!).getAllByRole('button', { name: /^Go on with/ })[0]).toHaveTextContent('no. 20'),
+    )
+    expect(within(dialog()!).queryByRole('textbox')).not.toBeInTheDocument()
+    await user.click(within(dialog()!).getAllByRole('button', { name: /^Go on with/ })[0]!)
+    // Not that one after all: asked again.
+    await user.click(button('Not this report'))
+    await user.click(within(dialog()!).getAllByRole('button', { name: /^Go on with/ })[0]!)
+    await waitFor(() => expect(button('Send')).toBeEnabled())
+    await user.click(button('Send'))
+    await waitFor(() => expect(status()).toHaveTextContent('Added to report no. 20'))
+    expect(calls('writeBack')).toEqual([[20, '', '', true]])
+    await user.click(button('Close'))
+    expect(offer()).not.toBeInTheDocument()
+  })
+
+  test('the top bar says it when the team wrote, not when a report only moved on', async () => {
+    await start(undefined, { myReports: () => Promise.resolve([report(16, { news: true, answer: 'Which card?' })]) })
+    await waitFor(() => expect(entry('There is news of your report')).toHaveTextContent('The team replied'))
+    cleanup()
+    await start(undefined, { myReports: () => Promise.resolve([report(16, { news: true, state: 'dev' })]) })
+    await waitFor(() => expect(entry('There is news of your report')).toHaveTextContent('Bug?'))
+  })
+
+  test('a player the team takes no more from reads why, as the window opens or after the press of Send', async () => {
+    let said: string | null = null
+    await start(undefined, {
+      reportsBlocked: () => Promise.resolve(said),
+      sendReport: () => Promise.resolve({ kind: 'banned', said: 'Come and talk to us.' }),
+    })
+    await user.click(entry())
+    await waitFor(() => expect(button('Send')).toBeEnabled())
+    await user.type(screen.getByRole('textbox'), 'hello')
+    await user.click(button('Send'))
+    expect(await screen.findByRole('dialog', { name: 'You can no longer send reports' })).toHaveTextContent('Come and talk to us.')
+    expect(screen.queryByRole('textbox')).not.toBeInTheDocument()
+    await user.click(button('Close'))
+    said = ''
+    crash()
+    await user.click(offer()!)
+    expect(await screen.findByRole('dialog', { name: 'You can no longer send reports' })).toHaveTextContent(
+      'For anything else, come to our Discord.',
+    )
+    expect(within(dialog()!).queryByRole('button', { name: 'Send' })).not.toBeInTheDocument()
+    await user.click(button('Discord'))
+    expect(calls('openLink')).toHaveLength(1)
+  })
+
+  test('which reports can be added to, and which are offered', () => {
+    const fixed = report(5, { state: 'fixed', version: '2.2.10' })
+    expect(['', '2.2.9', '2.2.10', '2.3.0'].map((v) => canWriteBack(fixed, v))).toEqual([false, false, true, true])
+    const now = Date.now() / 1000
+    const old = report(4, { sentAt: now - 15 * 24 * 3600 })
+    const offered = (bug: string) =>
+      toGoOnWith([report(9), report(8), report(7), report(6, { bug: 'x', sentAt: 9 + now - 1e6 }), old, fixed], bug, '2.2.9', now)
+    expect(offered('manual').map((one) => one.number)).toEqual([9, 8, 7])
+    expect(offered('x')[0]!.number).toBe(6)
   })
 
   test('one just sent is among them', async () => {
@@ -406,7 +486,10 @@ describe('the reports already sent', () => {
   test('the window on a crash is about that crash, and has the others beside it once it left', async () => {
     const mine = [report(16, { news: true })]
     await start({ kind: 'sent', number: 23 }, { myReports: () => Promise.resolve([...mine]) })
-    await openAfterCrash()
+    crash()
+    await user.click(offer()!)
+    await user.click(button('No, it is another problem'))
+    await waitFor(() => expect(button('Send')).toBeEnabled())
     expect(within(dialog()!).queryByRole('radio')).not.toBeInTheDocument()
     expect(screen.getByRole('textbox', { name: /What were you doing\?/ })).toBeInTheDocument()
     mine.unshift(report(23, { about: '', crash: true }))

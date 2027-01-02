@@ -65,6 +65,11 @@ impl Scene {
 
     /// `told`: a list that writes down what it is told, in place of the card's.
     fn with(told: Option<ID3D12GraphicsCommandList7>) -> Option<Scene> {
+        Self::of(TRACES, told)
+    }
+
+    /// `hash`: what the program that traces is known by.
+    fn of(hash: u64, told: Option<ID3D12GraphicsCommandList7>) -> Option<Scene> {
         let code = compiled("cs_6_6", RAYS)?;
         let data = Data {
             stage: COMPUTE,
@@ -72,8 +77,8 @@ impl Scene {
             raw_srvs: vec![[248, u32::from(TABLE_A), 1, 1]],
             ..Data::default()
         };
-        let object = Object { programs: vec![(5, TRACES)], parts: vec![] };
-        let mut d = Desk::with(super::super::super::testgpu::Gpu::get()?, "rays", &[(TRACES, 3, 0, data.written(), code)], &[object], false, told)?;
+        let object = Object { programs: vec![(5, hash)], parts: vec![] };
+        let mut d = Desk::with(super::super::super::testgpu::Gpu::get()?, "rays", &[(hash, 3, 0, data.written(), code)], &[object], false, told)?;
         let table = d.layout(2, &[(3, 1)], &[], &[]);
         let program = d.m.take(0x130);
         put(program + 0x108, [0xffu8, 0xff, TABLE_A, 0xff]);
@@ -262,6 +267,169 @@ fn work_waits_for_a_structure_that_is_not_built() {
     s.d.write(RESULTS, &before);
     s.top(&[]);
     assert_eq!(s.hits(), [MISS; 8]);
+}
+
+/// Keeps what is said on this thread.
+#[derive(Default)]
+struct Heard(Mutex<Vec<String>>);
+
+impl tracing::Subscriber for Heard {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        struct Text(String);
+        impl tracing::field::Visit for Text {
+            fn record_debug(&mut self, _: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                self.0 += &format!("{value:?}");
+            }
+        }
+        let mut text = Text(String::new());
+        event.record(&mut text);
+        self.0.lock().unwrap().push(text.0);
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// What the sun's three programs trace is told of ([`super::super::super::suns_rays`]): in the log at the first dispatch, in the report the last one. What any other traces is not.
+#[test]
+fn what_the_suns_programs_trace_is_told_and_what_others_do_is_not() {
+    for (hash, told) in [(TRACES, false), (0x7ec1_22fc_9eed_f367, true)] {
+        let Some(mut s) = Scene::of(hash, None) else { return };
+        let frames = |s: &Scene, n: u32| (0..n).for_each(|_| assert!(s.d.r.ends.frame(std::time::Instant::now(), |_| true)));
+        let place = HIGH + 0x100;
+        s.d.write(place, &corners(0.0, 5.0).iter().flatten().map(|f| f.to_bits()).collect::<Vec<_>>());
+        let one = s.geometry([0, 6], [0, 3], 0, 0, place, 12);
+        let (record, at) = s.record(ALLOW_UPDATE | 4, &[one], 0);
+        // SAFETY: a record of the test's.
+        unsafe { s.d.rec.build(&[record], &[at], &[0]) };
+        frames(&s, 2);
+        s.top(&[(0.0, 1, at), (2.0, 2, at)]);
+        frames(&s, 3);
+        let heard = Arc::new(Heard::default());
+        tracing::subscriber::with_default(heard.clone(), || {
+            assert_eq!(s.hits()[..2].iter().map(|hit| hit.far).collect::<Vec<_>>(), [15.0; 2], "it traces");
+            s.hits();
+        });
+        let said: Vec<String> = heard.0.lock().unwrap().iter().filter(|said| said.contains("sun's rays")).cloned().collect();
+        let report = super::super::super::suns_rays::suns().told(s.d.r.ends.all() + 1, &[]);
+        if !told {
+            assert_eq!((said.len(), &report[..]), (0, "nothing"));
+            continue;
+        }
+        assert_eq!(said.len(), 1, "once, at the first of two: {said:?}");
+        assert!(said[0].starts_with("PC renderer: the sun's rays for the first time, cs=7ec122fc9eedf367 in frame 5: ") && said[0].ends_with(", built in frame 2, 3 frames before"), "{said:?}");
+        let all: Vec<&str> = report.split("in a list without marks, frame 5, 1 frames before this: table 0 place 1 has one of 2 instances at 0x").collect();
+        assert!(all.len() == 3 && all[0] == "cs=7ec122fc9eedf367, given 2 times in all: ", "{report}");
+        assert!(all[1].contains(" bytes, waited for, in an earlier submission, untouched since"), "the newest first; the first of the two closed the list with the build: {report}");
+        assert!(all[2].contains(" bytes, waited for, in the same submission, untouched since"), "{report}");
+        // Named and not built, where work does not wait for that: the program gets the empty one.
+        let unbuilt = s.d.r.rays.take(0x1000).unwrap();
+        s.d.r.rays.wait(false);
+        s.show(unbuilt);
+        assert_eq!(s.hits(), [MISS; 8]);
+        let report = super::super::super::suns_rays::suns().told(9, &[]);
+        assert!(report.contains("given 3 times in all: in a list without marks, frame 5, 4 frames before this: table 0 place 1 has the empty one of ours; in a list"), "{report}");
+        s.d.quiet();
+    }
+}
+
+/// The number a list has in the log stands with what was given in it, so that the one the card stood in is found.
+#[test]
+fn the_list_the_suns_programs_are_in_is_told_by_its_number_in_the_log() {
+    use super::super::super::stood::tests::AS_IF;
+    let (_, list) = super::super::super::noted::tests::told(false, std::time::Duration::ZERO);
+    AS_IF.set(Some(0x1000));
+    let made = Scene::of(0x7ec1_22fc_9eed_f367, Some(list));
+    let Some(mut s) = made else { return AS_IF.set(None) };
+    s.top(&[]);
+    // SAFETY: the context is as the engine leaves it before a dispatch, and this is its thread.
+    unsafe { s.d.rec.dispatch([1, 1, 1], None) };
+    AS_IF.set(None);
+    let report = |stood: &[u32]| super::super::super::suns_rays::suns().told(1, stood);
+    assert!(report(&[]).contains(" in list 7, frame 0, 1 frames before this: "), "{}", report(&[]));
+    assert!(report(&[7]).contains(" in list 7, WHICH THE CARD HAD BEGUN AND NOT FINISHED, frame 0, "), "{}", report(&[7]));
+}
+
+/// The report has what a structure was built with, and what became of its memory behind the dispatch.
+#[test]
+fn what_becomes_of_what_the_suns_programs_trace_is_told() {
+    let Some(mut s) = Scene::of(0x7ec1_22fc_9eed_f367, None) else { return };
+    let report = || super::super::super::suns_rays::suns().told(99, &[]).split("; in a list without marks, ").next().unwrap().to_owned();
+    let ends = |what: &str| {
+        let said = report();
+        assert!(said.rsplit_once(" bytes, waited for, in the same submission, ").is_some_and(|(_, since)| since.starts_with(what)), "{what}: {said}");
+    };
+    let frame = |s: &Scene| assert!(s.d.r.ends.frame(std::time::Instant::now(), |_| true));
+    let place = HIGH + 0x100;
+    s.d.write(place, &corners(0.0, 5.0).iter().flatten().map(|f| f.to_bits()).collect::<Vec<_>>());
+    let one = s.geometry([0, 6], [0, 3], 0, 0, place, 12);
+    let (record, at) = s.record(ALLOW_COMPACTION | ALLOW_UPDATE | 4, &[one], 0);
+    // SAFETY: a record of the test's.
+    unsafe { s.d.rec.build(&[record], &[at], &[0]) };
+    s.top(&[(0.0, 1, at)]);
+    // Into more memory than it takes, as the engine may have it. Of its own stretch, which it deals out by itself.
+    const HAS: u64 = 0x2_0000;
+    let (top, _) = s.record_of(Inputs::new(TOP, 8, 1, INSTANCES), 0);
+    let to = s.d.r.rays.take_stretch(HAS).expect("a stretch");
+    let traced = |s: &mut Scene| {
+        // SAFETY: a record of the test's.
+        unsafe { s.d.rec.build(&[top], &[to], &[]) };
+        s.show(to);
+        assert_eq!(s.hits()[0].far, 15.0, "it traces");
+    };
+    assert!(s.d.r.rays.piece(to, HAS));
+    traced(&mut s);
+    // SAFETY: what the test has written.
+    let takes = unsafe { s.d.r.rays.sizes_of(top + 0x28) }[0];
+    assert!(takes < HAS && report().contains(&format!("table 0 place 1 has one of 1 instances at {to:#x}, built in frame 0, 0 frames before, the first there, taking {takes:#x} of its {HAS:#x} bytes, waited for, ")), "{}", report());
+    ends("untouched since");
+    // The engine gives its piece back, and deals it out again.
+    s.d.r.rays.given_back(to, "");
+    ends("given back in frame ");
+    assert!(!report().contains("dealt out"));
+    assert!(s.d.r.rays.piece(to, 0x100));
+    ends("given back in frame ");
+    assert!(report().contains(", dealt out in frame "), "{}", report());
+    // One of geometry is built there, or a smaller copy put there.
+    for small in [false, true] {
+        assert!(s.d.r.rays.piece(to, HAS));
+        traced(&mut s);
+        ends("untouched since");
+        frame(&s);
+        // SAFETY: records of the test's.
+        unsafe { if small { s.d.rec.make_small(&[at], &[to]) } else { s.d.rec.build(&[record], &[to], &[0]) } };
+        let over = format!("built over in frame {}", s.d.r.ends.all());
+        ends(&over);
+        // Brought up to date there it builds over nobody, and the book is not asked: there are hundreds of those in a frame.
+        frame(&s);
+        let updated = |s: &Scene| s.d.r.rays.counts.updated.load(Relaxed);
+        let before = updated(&s);
+        // SAFETY: as above.
+        unsafe { s.d.rec.build(&[record], &[to], &[1]) };
+        assert_eq!(updated(&s), before + 1, "it is an update");
+        ends(&over);
+    }
+    // A piece of ours is dealt out again some frames after it was given back.
+    let to = s.d.r.rays.take(HAS).expect("memory");
+    // SAFETY: a record of the test's.
+    unsafe { s.d.rec.build(&[top], &[to], &[]) };
+    s.show(to);
+    s.hits();
+    ends("untouched since");
+    s.d.r.rays.given_back(to, "");
+    (0..super::super::super::field::FRAMES).for_each(|_| s.d.r.rays.frame());
+    assert!(!report().contains("dealt out"));
+    while !report().contains(", dealt out in frame ") {
+        assert!(s.d.r.rays.take(HAS).expect("memory") <= to, "it is dealt out by now: {}", report());
+    }
+    s.d.quiet();
 }
 
 /// What the builder is told of geometries with nothing to build, by a list that no card runs: one triangle or box each, at an address of ours.

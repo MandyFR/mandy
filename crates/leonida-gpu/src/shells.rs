@@ -1,8 +1,8 @@
 //! What an RTX 50 does with one mesh program: `LEONIDA_RTX50_SHELLS`.
 //!
-//! [`MESH`] draws thin shells with holes, one above the other, on a thing that bones move: a nap, or what is frayed. 21 of the
-//! 22 reports of a lost NVIDIA card that name the list it was at have it in that list, by the count of the one who keeps the
-//! reports, and all 21 are GeForce RTX 50 cards. In the two logs that say when it was first drawn (`crate::pairdrawn`) the card
+//! [`MESH`] draws thin shells with holes, one above the other, on a thing that bones move: a nap, or what is frayed. By the
+//! count of 31 December 2026 of the one who keeps the reports, 21 of 22 of a lost NVIDIA card in the Stable that name the list
+//! it was at have it in that list, and all 21 are GeForce RTX 50 cards. Five more with it came by 2 January, all of such cards. In the two logs that say when it was first drawn (`crate::pairdrawn`) the card
 //! did not answer any more from about that moment on. There is no log of an RTX 50 that drew it and went on. That is not to say
 //! that it is what the card stops at: in the one report that tells it, another program was as new, and the last one begun was a
 //! third.
@@ -18,12 +18,12 @@
 //! did it: the draw alone, the corners or the division. One at a time is taken off to tell: `LEONIDA_FIRST_DRAW_ALONE=0` takes off
 //! the first, `32bit` the corners, `1` the corners and the division.
 //!
-//! - `bounds`, what holds by itself: as `32bit`, and the corners it gives out are held within what Direct3D says can be
+//! - `0`, what holds by itself: left out.
+//! - `bounds`: as `32bit`, and the corners it gives out are held within what Direct3D says can be
 //!   clipped and divided (`leonida_shader::emit::set_bounded_positions`). A sound corner keeps its bits. A triangle
 //!   with one beyond that, endless or no number is not drawn, or a part of it where its others are wild as well.
 //! - `32bit`: drawn, its division made without 64-bit numbers, the same to the bit for every input
 //!   (`leonida_shader::emit::set_halved_products`).
-//! - `0`: left out.
 //! - `1`: drawn as it is.
 //!
 //! Why the corners: with made-up bones of old memory the program gives out finite corners far beyond that, and Windows'
@@ -33,11 +33,15 @@
 //! switch says but `32bit` and `1`. With `bounds` no corner of the two beyond that, endless or no number goes to the
 //! card: one that is lost all the same was not lost at such a place. What else a corner has (colours, directions) goes as it is.
 //!
-//! In 2.2.7, with `32bit` and the draw alone, two cards were lost at it all the same, 4 and 6 ms after it was sent; so neither
-//! the 64-bit products nor what runs beside it is the reason. In the 17 losses at it with the page fault data kept, the
-//! system told of no page fault. Its sister for things that stand still was drawn with the same pixel program, outputs and
-//! states for thousands of frames on a card that was then lost at this one. With the switch not set a card is therefore lost
-//! at it once, and the next start leaves it out ([`kept`]).
+//! In 2.2.7, with `32bit`, three cards were lost at it all the same. Two of them had the draw alone, and were lost 4 and 6 ms
+//! after it was sent; so neither the 64-bit products nor what runs beside it is the reason. The third is lost there each time
+//! its player comes to one place of the game, by his word (reports 750 and 751, which came after the count above). In the 17
+//! losses at it with the page fault data kept, the system told of no page fault. Its sister for things that stand still was
+//! drawn with the same pixel program, outputs and states for thousands of frames on a card that was then lost at this one.
+//!
+//! So it is left out by itself: no form that draws it is known to hold, and `bounds` was in no release. Nothing is noted of a
+//! loss then, for nothing is drawn by itself that could be lost, and a note that lies there is neither read nor taken away
+//! ([`kept`]). Who sets `bounds`, `32bit` or `1` by hand gets it, each time, whatever happened before.
 //!
 //! Left out, nothing is drawn with it and nothing else changes. No player has said yet whether the card holds then, nor
 //! whether the thing under the shells is still there. The log says when the first such draw was left out: a game that goes on
@@ -56,9 +60,9 @@ const TWIN: &str = "6004555f2283c316";
 
 const SWITCH: &str = "LEONIDA_RTX50_SHELLS";
 
-/// What holds on an RTX 50 with the switch not set, until a card was lost at it ([`kept`]). With another form here
-/// [`kept`]'s number of the form goes up by one.
-const BY_ITSELF: Shells = Shells::WithinBounds;
+/// What holds on an RTX 50 with the switch not set. Is it a form that draws, then until a card was lost at it ([`kept`]), and
+/// with a new one [`kept`]'s number of the form goes up by one.
+const BY_ITSELF: Shells = Shells::LeftOut;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Shells {
@@ -85,14 +89,19 @@ fn of(rtx_50: bool, asked: Option<&str>, lost_before: bool) -> Shells {
     }
 }
 
-fn said(shells: Shells) -> String {
+/// The line at the start. `by_itself`: the switch does not say so.
+fn said(shells: Shells, by_itself: bool) -> String {
     let what = match shells {
         Shells::LeftOut => format!("nothing is drawn with it, and the corners of its twin {TWIN} are held within bounds"),
         Shells::WithinBounds => format!("drawn, its division made without 64-bit numbers, and its corners and those of its twin {TWIN} held within bounds"),
         Shells::WithoutWideProducts => "drawn, its division made without 64-bit numbers".to_owned(),
         Shells::AsTheyAre => "drawn as it is".to_owned(),
     };
-    format!("GeForce RTX 50: mesh program {MESH}, new in the lists such cards were lost in: {what} ({SWITCH}: 0 left out, bounds, 32bit, 1 as it is)")
+    let back = match (shells, by_itself) {
+        (Shells::LeftOut, true) => format!(". It is left out by itself: the nap or the fraying of some things that move is missing, and perhaps more. {SWITCH}=bounds draws it again, from the next start on"),
+        _ => String::new(),
+    };
+    format!("GeForce RTX 50: mesh program {MESH}, new in the lists such cards were lost in: {what} ({SWITCH}: 0 left out, bounds, 32bit, 1 as it is){back}")
 }
 
 #[cfg(test)]
@@ -102,7 +111,7 @@ thread_local! {
 }
 
 static HERE: OnceLock<Shells> = OnceLock::new();
-/// For a run on an RTX 50 that draws what is drawn by itself, or would but for a loss before ([`card_is`]).
+/// For a run on an RTX 50 that draws what is drawn by itself, or would but for a loss before ([`card_is`]): none where nothing is.
 static KEPT: OnceLock<kept::Kept> = OnceLock::new();
 
 /// The card is an RTX 50 or not: settles what holds, for good, tells the translator, and says it in the log. Called before
@@ -112,17 +121,19 @@ pub(crate) fn card_is(rtx_50: bool, driver: Option<i64>) {
     let here = |lost_before| of(rtx_50, asked, lost_before);
     // (A run that draws another form than the one drawn by itself, or none, says nothing of that one: it is noted nowhere, and the
     // note of a loss before stays.)
-    let kept = driver.filter(|_| rtx_50 && here(false) == BY_ITSELF).and_then(|driver| {
+    let draws = BY_ITSELF != Shells::LeftOut;
+    let kept = driver.filter(|_| rtx_50 && draws && here(false) == BY_ITSELF).and_then(|driver| {
         let data = leonida_core::Config::load().ok()?.data_subdir("card").ok()?;
         Some(KEPT.get_or_init(|| kept::Kept::of(&data, driver)))
     });
     let lost_before = kept.is_some_and(kept::Kept::lost_before);
     let shells = *HERE.get_or_init(|| here(lost_before));
-    leonida_shader::emit::set_halved_products(matches!(shells, Shells::WithinBounds | Shells::WithoutWideProducts));
-    // (Where the shells are left out the twin is drawn all the same.)
+    // (Where the shells are left out their pipelines are made beforehand all the same, `crate::pipeline::known`: in the form of
+    // `bounds`, which is then there for who sets that. And the twin is drawn.)
+    leonida_shader::emit::set_halved_products(shells != Shells::AsTheyAre);
     leonida_shader::emit::set_bounded_positions(matches!(shells, Shells::WithinBounds | Shells::LeftOut));
     if rtx_50 {
-        tracing::info!("{}", said(shells));
+        tracing::info!("{}", said(shells, asked.is_none()));
         if lost_before {
             tracing::info!(
                 "GeForce RTX 50: a run before this one ended within frames of the first draw with mesh program {MESH}, with this driver: the card was lost, or the game was closed just then. \
@@ -203,9 +214,9 @@ mod tests {
         let asked = [Some("0"), Some("bounds"), Some("32bit"), Some("1"), None, Some("")];
         let said = [Shells::LeftOut, Shells::WithinBounds, Shells::WithoutWideProducts, Shells::AsTheyAre];
         let rtx_50 = asked.map(|asked| of(true, asked, false));
-        assert_eq!((&rtx_50[..4], &rtx_50[4..]), (&said[..], &[Shells::WithinBounds; 2][..]));
+        assert_eq!((&rtx_50[..4], &rtx_50[4..]), (&said[..], &[Shells::LeftOut; 2][..]), "left out by itself, and what the player says holds");
         assert_eq!(asked.map(|asked| of(false, asked, true)), [Shells::AsTheyAre; 6]);
-        // Where a card was lost at it, it is left out, but what the player says holds.
+        // The same where a card was lost at it.
         let lost = asked.map(|asked| of(true, asked, true));
         assert_eq!((&lost[..4], &lost[4..]), (&said[..], &[Shells::LeftOut; 2][..]));
     }
@@ -228,11 +239,11 @@ mod tests {
             said.lines().find(|line| line.contains("holds ")).unwrap_or_else(|| panic!("{said}")).to_owned()
         };
         for (card, asked, holds, halves, held) in [
-            ("blackwell", "", Shells::WithinBounds, true, true),
+            // (Both programs have the form they have with `bounds`.)
+            ("blackwell", "", Shells::LeftOut, true, true),
             ("blackwell", "bounds", Shells::WithinBounds, true, true),
             ("blackwell", "32bit", Shells::WithoutWideProducts, true, false),
-            // (Nothing is drawn with the one, and the other's corners are held.)
-            ("blackwell", "0", Shells::LeftOut, false, true),
+            ("blackwell", "0", Shells::LeftOut, true, true),
             ("blackwell", "1", Shells::AsTheyAre, false, false),
             ("ada", "", Shells::AsTheyAre, false, false),
             ("ada", "bounds", Shells::AsTheyAre, false, false),
@@ -244,42 +255,39 @@ mod tests {
         }
     }
 
-    /// By way of [`card_is`], each run a process of its own in one data folder, and each ends with such a draw on the card: only what
-    /// is drawn by itself is noted, and a run with another form leaves that note.
+    /// By way of [`card_is`], each run a process of its own in one data folder. Nothing is drawn by itself, so no run notes a
+    /// loss. A note that lies there, from a build that did draw it by itself, changes nothing and stays. And who sets a form by
+    /// hand gets it, with such a note as well.
     #[test]
-    fn a_run_with_another_form_writes_no_note_and_takes_none_away() {
+    fn no_run_notes_a_loss_and_a_note_that_is_there_changes_nothing() {
         const CHILD: &str = "LEONIDA_TEST_SHELLS_FORM";
         if std::env::var_os(CHILD).is_some() {
             card_is(true, Some(1));
             first_goes(MESH);
             println!("holds {:?}", HERE.get().expect("settled"));
-            // (And one that goes on, the card through with it in frame 5:)
-            if std::env::var_os(SWITCH).is_some_and(|asked| asked == "32bit") {
-                KEPT.get().into_iter().for_each(|kept| kept.ran(5));
-                frame_begins(50);
-            }
             return;
         }
         let data = tempfile::tempdir().unwrap();
+        let file = data.path().join("card/rtx50-first-draw.txt");
         let run = |asked: &str| {
             let mut child = std::process::Command::new(std::env::current_exe().unwrap());
-            child.args(["--exact", "shells::tests::a_run_with_another_form_writes_no_note_and_takes_none_away", "--nocapture"]);
+            child.args(["--exact", "shells::tests::no_run_notes_a_loss_and_a_note_that_is_there_changes_nothing", "--nocapture"]);
             let out = child.env(CHILD, "1").env("LEONIDA_DATA_DIR", data.path()).env(SWITCH, asked).output().unwrap();
             let said = String::from_utf8_lossy(&out.stdout).into_owned();
             let holds = said.split_once("holds ").unwrap_or_else(|| panic!("{said}")).1.lines().next().unwrap().to_owned();
-            (holds, std::fs::read_to_string(data.path().join("card/rtx50-first-draw.txt")).is_ok_and(|note| note.contains("form 2")))
+            (holds, std::fs::read_to_string(&file).ok())
         };
-        let runs = ["32bit", "1", "0", "", "32bit", "1", ""].map(run);
-        let want = [
-            ("WithoutWideProducts", false),
-            ("AsTheyAre", false),
-            ("LeftOut", false),
-            ("WithinBounds", true),
-            ("WithoutWideProducts", true),
-            ("AsTheyAre", true),
-            ("LeftOut", true),
-        ];
-        assert_eq!(runs.each_ref().map(|(holds, noted)| (holds.as_str(), *noted)), want);
+        // (As [`kept`] writes it for this driver.)
+        let note = format!("mesh program {MESH}, form 2, driver 0.0.0.1\n");
+        for there in [None, Some(&note)] {
+            if let Some(note) = there {
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                std::fs::write(&file, note).unwrap();
+            }
+            for (asked, holds) in [("", "LeftOut"), ("bounds", "WithinBounds"), ("32bit", "WithoutWideProducts"), ("1", "AsTheyAre"), ("0", "LeftOut"), ("", "LeftOut")] {
+                assert_eq!(run(asked), (holds.to_owned(), there.cloned()), "{asked:?}");
+            }
+        }
     }
 
     /// The note is there from the moment the pair's first draw is recorded, whether it goes to the card alone or not, and goes
@@ -341,10 +349,14 @@ mod tests {
             (Shells::AsTheyAre, ": drawn as it is", false),
         ];
         for (shells, part, held) in says {
-            let said = said(shells);
+            let said = said(shells, false);
             assert!([part, MESH, "LEONIDA_RTX50_SHELLS: 0 left out, bounds, 32bit, 1 as it is"].iter().all(|part| said.contains(part)), "{said}");
             assert_eq!(said.contains(TWIN) && said.contains("held within bounds"), held, "{said}");
+            assert!(!said.contains("by itself"), "the player said so: {said}");
         }
+        // Where nobody asked for it the line says that as well, what is missing, and how to have it back.
+        let alone = said(BY_ITSELF, true);
+        assert!([": nothing is drawn", "left out by itself", "is missing, and perhaps more", "LEONIDA_RTX50_SHELLS=bounds draws it again"].iter().all(|part| alone.contains(part)), "{alone}");
         let told = AtomicBool::new(false);
         assert!(first_left_out(&told, 62_949).is_some_and(|line| line.contains(MESH) && line.contains("in frame 62949")));
         assert_eq!(first_left_out(&told, 62_950), None);
