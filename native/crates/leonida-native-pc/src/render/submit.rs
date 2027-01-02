@@ -411,7 +411,7 @@ impl Submission {
             return;
         }
         let queue = &self.cards[which].queue;
-        let began = Instant::now();
+        let (began, noted) = (Instant::now(), super::timeline::began());
         // (If that fails the device is gone, and the next call says it.)
         let _ = self.mapper.before(queue);
         if which == 0 {
@@ -425,6 +425,7 @@ impl Submission {
         unsafe { queue.ExecuteCommandLists(&g.group) };
         g.names.drain(..).for_each(super::generate::ran);
         labels::went("called", which, began.elapsed().as_micros() as u64, g.group.len() as u64);
+        super::timeline::sent(which, noted, g.group.len());
         g.group.clear();
         self.counts.calls[which].fetch_add(1, Relaxed);
         self.counts.microseconds.fetch_add(began.elapsed().as_micros() as u64, Relaxed);

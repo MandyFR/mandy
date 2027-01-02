@@ -172,6 +172,7 @@ impl Clock {
         }
         // SAFETY: the answers of this list, which the card has written: its list is through, and is not used again before this call is.
         let at = unsafe { std::slice::from_raw_parts((self.answers[queue].seen as *const u64).add(number * self.marks), marks.len() + 1) };
+        super::timeline::landed(queue, marks, at);
         for (i, &kind) in marks.iter().enumerate() {
             let k = s.kinds.entry((queue, kind)).or_default();
             k.0 += at[i + 1].saturating_sub(at[i]);
@@ -189,6 +190,13 @@ impl Clock {
 
     fn frame(&self) {
         lock(&self.sums).frames += 1;
+    }
+
+    fn device(&self) -> Option<ID3D12Device> {
+        let mut device = None;
+        // SAFETY: a plain query; the place is this function's own.
+        unsafe { self.heap.GetDevice(&mut device) }.ok()?;
+        device
     }
 
     /// What was looked at is over and done with: neither its sums nor its names (textures get other numbers) are for the next time.
@@ -437,6 +445,7 @@ pub(crate) fn frame() -> Option<String> {
     let clock = there()?;
     if wanted() > 0 {
         clock.frame();
+        super::timeline::frame(|| clock.device(), |kind| lock(&clock.names).get(&kind).cloned().unwrap_or_else(|| "?".into()));
         return None;
     }
     let then = {
