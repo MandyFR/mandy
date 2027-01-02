@@ -102,7 +102,7 @@ describe('the Mods page', () => {
     ])
     await go('Browse')
     expect(nav.getByRole('button', { name: 'Browse' })).toHaveAttribute('aria-pressed', 'true')
-    expect(shelves()).toEqual(['To install', 'Not tried by us', 'Not installable yet', 'Your sources'])
+    expect(shelves()).toEqual(['To install', 'Not verified yet', 'Not installable yet', 'Your sources'])
     await go('Updates')
     expect(shelves()).toEqual(['Ready to update', 'Version history'])
     expect(shownMods()).toEqual(['sample-plugin'])
@@ -164,10 +164,10 @@ describe('the Mods page', () => {
 
   test('a mod we used in the game says so, with the version; one we did not says that too', async () => {
     await openMods()
-    expect(within(row('sample-hook')).getByText('Tried by us')).toBeInTheDocument()
+    expect(within(row('sample-hook')).getByText('Verified')).toBeInTheDocument()
     expect((await choose('sample-hook')).getByText('Yes, with Mandy 2.2.0')).toBeInTheDocument()
     expect((await choose('sample-camera')).getByText('Not yet')).toBeInTheDocument()
-    expect(within(row('sample-camera')).queryByText('Tried by us')).toBeNull()
+    expect(within(row('sample-camera')).queryByText('Verified')).toBeNull()
   })
 
   test('Install downloads only on the click, then shows the mod installed', async () => {
@@ -192,7 +192,7 @@ describe('the Mods page', () => {
     const user = userEvent.setup()
     const card = () => within(screen.getByTestId('mod-card'))
     await user.click(within(row('sample-camera')).getByRole('button', { name: 'Install' }))
-    expect(card().getByText('Nobody here has tried it yet. Install it anyway?')).toBeInTheDocument()
+    expect(card().getByText('We have not seen it work in the game yet. Install it anyway?')).toBeInTheDocument()
     expect(card().getByRole('button', { name: 'Install anyway' })).toHaveFocus()
     await user.click(card().getByRole('button', { name: 'Cancel' }))
     expect(card().queryByText(/Install it anyway/)).toBeNull()

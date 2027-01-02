@@ -1373,7 +1373,11 @@ mod tests {
                 "{}",
                 entry.id
             );
-            assert!(entry.repo.starts_with("https://github.com/") && !entry.repo.ends_with('/'), "{}", entry.repo);
+            assert!(
+                ["https://github.com/", "https://git.gtahub.st/"].iter().any(|host| entry.repo.starts_with(host)) && !entry.repo.ends_with('/'),
+                "{}",
+                entry.repo
+            );
             assert!(entry.withdrawn || !entry.licence.trim().is_empty(), "{}: no licence", entry.id);
             let each = |t: &'static Texts| [("en", &t.en), ("fr", &t.fr), ("de", &t.de), ("es", &t.es), ("pt", &t.pt), ("ru", &t.ru)];
             for (lang, text) in each(&entry.description) {
@@ -1448,7 +1452,7 @@ mod tests {
     /// them; one more fails here until it is given another key ([`Setting`]) or is looked at too.
     #[test]
     fn the_keys_a_mod_shares_with_mandy_are_known() {
-        let known: [(&str, &[&str]); 7] = [
+        let known: [(&str, &[&str]); 8] = [
             ("vise", &["F4"]),
             ("vicehook", &["F4"]),
             // In a police car, an ambulance or a fire truck.
@@ -1458,6 +1462,8 @@ mod tests {
             ("nofilter", &["U"]),
             ("shiftworks", &["M", "T", "G", "R", "Ctrl", "F6", "F8"]),
             ("companion-pets", &["F6", "Mouse4", "Mouse5"]),
+            // Its author gives no way to choose another one before the first game.
+            ("worldsmith", &["F8"]),
         ];
         for entry in catalogue().unwrap().iter().filter(|entry| !entry.withdrawn) {
             for key in entry.key.iter().flat_map(|keys| keys.split(", ")) {
